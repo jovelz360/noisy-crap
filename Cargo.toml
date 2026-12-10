@@ -20,7 +20,7 @@ license = "MIT OR Apache-2.0"
 noisy-crap-ipc = { path = "crates/shared-ipc" }
 noisy-crap-core = { path = "crates/core" }
 noisy-crap-win = { path = "crates/platform-win" }
-noisy-crap-linux = { path = "crates/platform-linux" }
+noisy-crap-linux = { path = "crates/platform-linux", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

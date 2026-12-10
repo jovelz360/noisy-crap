@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+default = ["linux-wireguard"]
+linux-wireguard = ["noisy-crap-linux/wireguard"]
+
 [dependencies]
 noisy-crap-ipc.workspace = true
 noisy-crap-core.workspace = true

@@ -2,7 +2,7 @@
 
 **Zero-Silhouette Camouflage: Software Framework for EM Masking, RF Footprint Reduction, and Traffic Morphing**
 
-> *Release 1 (Windows `v0.1.0`) is available now. Zero external hardware, zero cloud dependencies, `< 0.5%` CPU at Level 0, `< 1%` at Level 1, and `< 0.5%` measured (`< 10%` budget) in Level 2.*
+> *Release 1 (Windows `v0.1.0`) and Release 2 (Linux) implemented behind a shared Rust core. Zero external hardware, zero cloud dependencies, `< 0.5%` CPU at Level 0, `< 1%` at Level 1, and `< 0.5%` measured (`< 10%` budget) in Level 2.*
 
 ---
 
@@ -12,8 +12,9 @@ Cheap Software-Defined Radios (SDRs) and portable Wi-Fi capture tools have made 
 
 **Noisy Crap** implements the **Zero-Silhouette** software-only defensive framework. Instead of illegal or physically impossible RF jamming, it uses **Zero-Silhouette Camouflage**: shrinking how far intentional wireless waves travel, breaking unintentional display/bus electromagnetic coherence in software, gating idle radios, and flattening encrypted network traffic patterns — orchestrated by a lightweight, context-aware Rust background daemon.
 
-Full Windows Release 1 engineering documentation and multi-page diagrams:
+Full Windows & Linux engineering documentation, audit, and multi-page diagrams:
 - [Detailed Windows Release 1 Technical Guide](docs/release-1-windows-detailed-guide.md)
+- [Cross-Platform Parity & Overhead Audit (R1 Windows vs. R2 Linux)](docs/cross-platform-audit-r2.md)
 - [Multi-Page Architecture & Dataflow Diagrams (Draw.io)](docs/diagrams/zero-silhouette-r1-architecture.drawio)
 - [Windows Release 1 Benchmark Report](docs/benchmarks-windows-r1.md)
 
@@ -81,12 +82,12 @@ Users can toggle **Auto-Context Mode** or manually lock **Level 0**, **Level 1**
 
 All OS-specific logic is isolated behind shared Rust traits (`EmShield`, `RfController`, `TrafficMorpher`, `BluetoothGuard`, `WindowWatcher`) in `crates/core`:
 
-| Module | Release 1: Windows (`v0.1.0` — Implemented) | Release 2: Linux (Planned) |
+| Module | Release 1: Windows (`v0.1.0` — Implemented) | Release 2: Linux (Implemented) |
 | --- | --- | --- |
-| **EM Display Overlay** | Direct3D 11 HLSL click-through overlay (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST`) | Vulkan / OpenGL GLSL via Wayland `zwlr_layer_shell_v1` or X11 |
-| **Wi-Fi TX & Band** | Coarse driver steps & band preference via `wlanapi.dll` + NDIS/WlanSvc registry | Exact dBm TX control, strict band/channel locking & IE randomization via `nl80211` |
-| **Traffic Morphing** | `wintun` + `boringtun` (VPS Mode); `WinDivert` (Serverless Mode) | Native `tun` + `boringtun` (VPS Mode); `NFQUEUE` / eBPF (Serverless Mode) |
-| **Bluetooth Guard** | Win32 Bluetooth + WinRT `Radio` APIs + `BTHPORT` KNOB hardening | BlueZ D-Bus + raw HCI key-entropy enforcement |
+| **EM Display Overlay** | Direct3D 11 HLSL click-through overlay (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST`) | GLSL `#version 300 es` via X11+XFixes/EGL & Wayland `zwlr_layer_shell_v1` |
+| **Wi-Fi TX & Band** | Coarse driver steps & band preference via `wlanapi.dll` + NDIS/WlanSvc registry | Exact dBm TX control (`1..=20 dBm`), scan suppression, band locking & MAC randomization via direct `nl80211` Netlink |
+| **Traffic Morphing** | `wintun` + `boringtun` (VPS Mode); `WinDivert` (Serverless Mode) | Native `/dev/net/tun` (`TUNSETIFF`) + `boringtun` (VPS Mode); `nftables` + `NFQUEUE` + decoy noise (Serverless Mode) |
+| **Bluetooth Guard** | Win32 Bluetooth + WinRT `Radio` APIs + `BTHPORT` KNOB hardening | BlueZ D-Bus + raw `AF_BLUETOOTH` HCI `Write_Scan_Enable` + KNOB `btmgmt sc only` & idle `rfkill` |
 
 ---
 
@@ -106,11 +107,11 @@ All OS-specific logic is isolated behind shared Rust traits (`EmShield`, `RfCont
 - `crates/shared-ipc` (`noisy-crap-ipc`) — Length-prefixed JSON IPC protocol, config/telemetry schemas, and Mode A 4-byte `0x5A` chaff codec.
 - `crates/core` (`noisy-crap-core`) — OS abstraction traits (`EmShield`, `RfController`, `TrafficMorpher`, `BluetoothGuard`, `WindowWatcher`) and `PlatformBackend`.
 - `crates/platform-win` (`noisy-crap-win`) — Complete Release 1 Windows backend (D3D11/HLSL, Bus Masking, `wlanapi.dll`/NDIS, WinRT/Win32 BT, `boringtun`/`wintun`, `WinDivert`).
-- `crates/platform-linux` (`noisy-crap-linux`) — Release 2 capability-aware Linux backend stub.
-- `crates/daemon` (`noisy-crap-daemon`, `noisy-crap-bench`) — Privileged policy engine, local `.wg.key` vault, Named Pipe IPC server, E2E suite, and Level 0–2 profiler.
+- `crates/platform-linux` (`noisy-crap-linux`) — Complete Release 2 Linux backend (X11/Wayland GLSL, `sched_setaffinity` bus masking, direct `nl80211`, BlueZ/HCI guard, `/dev/net/tun` + `nftables`/`NFQUEUE`, Hyprland/Sway/X11 watcher).
+- `crates/daemon` (`noisy-crap-daemon`, `noisy-crap-bench`) — Privileged policy engine, local `.wg.key` vault, Named Pipe / Unix Domain Socket IPC server, E2E suite, and Level 0–2 profiler.
 - `crates/vps-chaff-stripper` (`noisy-crap-vps-stripper`) — Companion VPS `boringtun` UDP endpoint stripping Mode A dummy chaff.
 - `apps/desktop` — Tauri v2 + React + TypeScript + Tailwind CSS desktop control panel and system tray.
-- `scripts/windows/` & `scripts/vps/` — Windows installer build / elevated Scheduled Task scripts and VPS systemd installer.
+- `scripts/windows/`, `scripts/linux/` & `scripts/vps/` — Windows NSIS/MSI + Task Scheduler scripts, Linux `.deb`/AppImage + systemd installer, and VPS systemd setup.
 
 ---
 
@@ -136,6 +137,20 @@ cargo test -p noisy-crap-vps-stripper -- loopback_wireguard_stripper_drops_chaff
 
 # 3. Build Windows NSIS/MSI release installers
 .\scripts\windows\build-release.ps1
+```
+
+### Linux Release 2 Packaging & Service Setup
+```bash
+# 1. Run workspace suite & overhead profiler
+cargo test --workspace
+cargo build --release -p noisy-crap-daemon --bin noisy-crap-bench
+./target/release/noisy-crap-bench
+
+# 2. Build .deb and .AppImage packages + bundled daemon sidecar
+./scripts/linux/build-release.sh
+
+# 3. Install hardened systemd service (enables CAP_NET_ADMIN/CAP_NET_RAW & noisy-crap group)
+sudo ./scripts/linux/install-service.sh
 ```
 
 ---

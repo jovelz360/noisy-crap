@@ -1,0 +1,79 @@
+name: Release 2 Linux Build & Audit
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  linux-test-and-bundle:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux Tauri & system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            pkg-config \
+            patchelf
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Build frontend & run Linux workspace tests
+        run: |
+          cd apps/desktop
+          npm ci
+          npm run build
+          cd ../..
+          cargo test --workspace
+
+      - name: Verify Level 0-2 CPU/RAM budgets (noisy-crap-bench)
+        run: |
+          cargo build --release -p noisy-crap-daemon --bin noisy-crap-bench
+          ./target/release/noisy-crap-bench
+
+      - name: Build Linux .deb & .AppImage packages
+        run: |
+          chmod +x scripts/linux/build-release.sh
+          ./scripts/linux/build-release.sh
+
+      - name: Upload Linux release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: zero-silhouette-linux-x86_64
+          path: |
+            target/release/bundle/deb/*.deb
+            target/release/bundle/appimage/*.AppImage
+            target/release/noisy-crap-daemon
+            target/release/noisy-crap-vps-stripper
