@@ -169,4 +169,27 @@ mod tests {
         bad_flag[1] = 0x99;
         assert_eq!(decode_chaff_frame(&bad_flag), Err(ChaffError::InvalidFlag(0x99)));
     }
+
+    #[test]
+    fn ipv4_udp_chaff_wrap_unwrap_and_checksum() {
+        let mut rng = ChaCha20Rng::from_seed([0x77; 32]);
+        let frame = encode_real_frame(b"inner-payload", &DEFAULT_BUCKETS, &mut rng).unwrap();
+        let pkt = wrap_chaff_in_ipv4_udp(
+            &frame,
+            [10, 66, 0, 2],
+            [10, 66, 0, 1],
+            51821,
+            CHAFF_INNER_UDP_PORT,
+        );
+        // Valid IPv4 header checksum evaluates to 0 when summed across full 20-byte header
+        assert_eq!(ipv4_header_checksum(&pkt[..20]), 0);
+        let unwrapped = unwrap_chaff_from_ipv4_udp(&pkt).expect("unwrap valid UDP");
+        assert_eq!(unwrapped, frame.as_slice());
+
+        // Non-UDP packet rejected
+        let mut tcp_pkt = pkt.clone();
+        tcp_pkt[9] = 6;
+        assert!(unwrap_chaff_from_ipv4_udp(&tcp_pkt).is_none());
+        assert!(unwrap_chaff_from_ipv4_udp(&pkt[..10]).is_none());
+    }
 }

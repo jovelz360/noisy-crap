@@ -59,6 +59,7 @@ async fn main() {
 
     let backend = build_platform_backend();
     let store = ConfigStore::new(config_path.clone());
+    std::env::set_var("NOISY_CRAP_WG_KEY_PATH", store.wireguard_key_path());
 
     if args.iter().any(|a| a == "--check-config") {
         let controller = DaemonController::new(backend, store);

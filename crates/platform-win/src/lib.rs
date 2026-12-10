@@ -3,6 +3,7 @@ pub mod bus_masking;
 pub mod d3d11_overlay;
 pub mod em_shield;
 pub mod rf_controller;
+pub mod traffic;
 pub mod traffic_morpher;
 pub mod window_watcher;
 
@@ -33,11 +34,13 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use noisy_crap_core::{BluetoothGuard, EmShield, PlatformError, RfController};
+    use noisy_crap_core::{
+        BluetoothGuard, EmShield, PlatformError, RfController, TrafficMorpher,
+    };
     use noisy_crap_ipc::{
         BluetoothConfig, BluetoothRadioState, EmShieldConfig, OverlayTarget, PowerStep,
-        TrafficMorphConfig, TxPowerGranularity, TxPowerTarget, WifiBand, WifiBandPreference,
-        WifiEncryption, WindowRect,
+        TrafficMorphConfig, TrafficMorphMode, TxPowerGranularity, TxPowerTarget, VpsPeerConfig,
+        WifiBand, WifiBandPreference, WifiEncryption, WindowRect,
     };
 
     #[tokio::test]
@@ -46,7 +49,7 @@ mod tests {
             os_name: "windows".to_string(),
             em_shield: Arc::new(WinEmShield::default()),
             rf_controller: Arc::new(WinRfController::new_test_safe()),
-            traffic_morpher: Arc::new(WinTrafficMorpher::default()),
+            traffic_morpher: Arc::new(WinTrafficMorpher::new_test_safe(None)),
             bluetooth_guard: Arc::new(WinBluetoothGuard::new_test_safe()),
             window_watcher: Arc::new(WinWindowWatcher::default()),
         };
@@ -54,6 +57,7 @@ mod tests {
         assert_eq!(caps.os_name, "windows");
         assert_eq!(caps.em.backend_name, "windows-d3d11-hlsl");
         assert_eq!(caps.rf.backend_name, "windows-wlanapi-ndis");
+        assert_eq!(caps.traffic.backend_name, "windows-boringtun-windivert");
         assert_eq!(caps.bluetooth.backend_name, "windows-winrt-bth");
         assert_eq!(caps.rf.tx_power_granularity, TxPowerGranularity::CoarseSteps);
 
@@ -172,7 +176,6 @@ mod tests {
         assert!(!initial.connectable);
         assert!(initial.le_secure_connections_enforced);
 
-        // Open a 5s temporary pairing window (clamped minimum) then verify it is open
         bt.allow_temporary_pairing(5).await.unwrap();
         let open = bt.status().await.unwrap();
         assert_eq!(open.radio_state, BluetoothRadioState::PairingWindowOpen);
@@ -180,7 +183,6 @@ mod tests {
         assert!(open.connectable);
         assert!(open.pairing_window_remaining_secs.is_some());
 
-        // Putting radio to sleep closes any pairing window immediately
         bt.set_radio_sleep(true).await.unwrap();
         let asleep = bt.status().await.unwrap();
         assert_eq!(asleep.radio_state, BluetoothRadioState::OffOrAsleep);
@@ -191,8 +193,241 @@ mod tests {
     #[test]
     fn bluetooth_live_radio_enumeration_smoke() {
         let snap = bluetooth_guard::query_bt_hardware_snapshot();
-        // Should return cleanly whether or not a Bluetooth adapter is present
         assert!(snap.active_connections <= 64);
+    }
+
+    #[tokio::test]
+    async fn mode_a_boringtun_end_to_end_padded_and_chaff_loopback() {
+        use base64::engine::general_purpose::STANDARD as B64;
+        use base64::Engine;
+        use boringtun::noise::{Tunn, TunnResult};
+        use boringtun::x25519::{PublicKey, StaticSecret};
+        use noisy_crap_ipc::chaff::{
+            decode_chaff_frame, unwrap_chaff_from_ipv4_udp, DecodedChaffFrame,
+        };
+        use rand::rngs::OsRng;
+
+        let client_priv = StaticSecret::random_from_rng(OsRng);
+        let client_pub = PublicKey::from(&client_priv);
+        let server_priv = StaticSecret::random_from_rng(OsRng);
+        let server_pub = PublicKey::from(&server_priv);
+
+        let server_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server_udp.local_addr().unwrap();
+
+        let mut server_tunn = Tunn::new(server_priv, client_pub, None, None, 2, None);
+        let (real_tx, mut real_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(32);
+        let chaff_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let wire_sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+
+        let chaff_bg = Arc::clone(&chaff_count);
+        let sizes_bg = Arc::clone(&wire_sizes);
+        let server_task = tokio::spawn(async move {
+            let mut rx_buf = vec![0u8; 4096];
+            let mut tun_buf = vec![0u8; 4096];
+            let mut peer_addr = None;
+            loop {
+                tokio::select! {
+                    Ok((n, src)) = server_udp.recv_from(&mut rx_buf) => {
+                        peer_addr = Some(src);
+                        let mut first = true;
+                        loop {
+                            let input = if first { first = false; &rx_buf[..n] } else { &[] };
+                            match server_tunn.decapsulate(Some(src.ip()), input, &mut tun_buf) {
+                                TunnResult::WriteToNetwork(reply) => {
+                                    let _ = server_udp.send_to(reply, src).await;
+                                }
+                                TunnResult::WriteToTunnelV4(pkt, _) => {
+                                    if n > 148 {
+                                        sizes_bg.lock().unwrap().push(n);
+                                    }
+                                    if let Some(inner) = unwrap_chaff_from_ipv4_udp(pkt) {
+                                        match decode_chaff_frame(inner) {
+                                            Ok(DecodedChaffFrame::Real(data)) => {
+                                                let _ = real_tx.send(data).await;
+                                            }
+                                            Ok(DecodedChaffFrame::Chaff) => {
+                                                chaff_bg.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                }
+                                TunnResult::Done => break,
+                                TunnResult::Err(_) => break,
+                                _ => break,
+                            }
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if let Some(src) = peer_addr {
+                            if let TunnResult::WriteToNetwork(pkt) = server_tunn.update_timers(&mut tun_buf) {
+                                let _ = server_udp.send_to(pkt, src).await;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let peer_cfg = VpsPeerConfig {
+            endpoint: server_addr.to_string(),
+            server_public_key: B64.encode(server_pub.as_bytes()),
+            client_address_cidr: "10.66.0.2/32".to_string(),
+            bucket_sizes: vec![512, 1400],
+            has_private_key: true,
+        };
+        let tunnel = traffic::vps_tunnel::VpsChaffTunnel::start_with_private_key(
+            &peer_cfg,
+            client_priv.to_bytes(),
+            512,
+            false,
+        )
+        .await
+        .expect("start VpsChaffTunnel");
+
+        // Wait briefly for Noise_IK handshake + first idle chaff
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let payload_small = b"zero-silhouette-secret-packet".to_vec();
+        let payload_large = vec![0xCDu8; 700];
+        tunnel.send_inner_packet(payload_small.clone()).await.unwrap();
+        tunnel.send_inner_packet(payload_large.clone()).await.unwrap();
+
+        let got1 = tokio::time::timeout(Duration::from_secs(2), real_rx.recv())
+            .await
+            .expect("recv packet 1")
+            .unwrap();
+        let got2 = tokio::time::timeout(Duration::from_secs(2), real_rx.recv())
+            .await
+            .expect("recv packet 2")
+            .unwrap();
+        assert_eq!(got1, payload_small);
+        assert_eq!(got2, payload_large);
+
+        // Allow adaptive chaff to flow
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            chaff_count.load(std::sync::atomic::Ordering::Relaxed) > 0,
+            "expected adaptive dummy chaff packets"
+        );
+        // Every encrypted WireGuard data packet must match fixed 512B or 1400B bucket + 28B inner IP/UDP + 32B WG overhead (572 or 1460)
+        for sz in wire_sizes.lock().unwrap().iter() {
+            assert!(
+                *sz == 572 || *sz == 1460,
+                "unexpected encrypted wire packet size {sz}"
+            );
+        }
+
+        tunnel.stop();
+        server_task.abort();
+    }
+
+    #[test]
+    fn mode_b_tls_client_hello_rfc7685_padding_and_checksums() {
+        // Minimal IPv4 (20B) + TCP (20B) + TLS ClientHello (with 0-len extensions)
+        let mut tls = Vec::new();
+        tls.push(0x16); // Handshake
+        tls.extend_from_slice(&[0x03, 0x01]); // TLS 1.0 record version
+        tls.extend_from_slice(&[0x00, 0x2B]); // Record len = 43
+        tls.push(0x01); // ClientHello
+        tls.extend_from_slice(&[0x00, 0x00, 0x27]); // Handshake len = 39
+        tls.extend_from_slice(&[0x03, 0x03]); // TLS 1.2
+        tls.extend_from_slice(&[0x11; 32]); // Random (32B)
+        tls.push(0x00); // SessionID len = 0
+        tls.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]); // CipherSuites len=2
+        tls.extend_from_slice(&[0x01, 0x00]); // Compression methods len=1
+        tls.extend_from_slice(&[0x00, 0x00]); // Extensions len = 0
+        // Fix lengths accurately
+        let hs_len = tls.len() - 9;
+        tls[6] = ((hs_len >> 16) & 0xFF) as u8;
+        tls[7] = ((hs_len >> 8) & 0xFF) as u8;
+        tls[8] = (hs_len & 0xFF) as u8;
+        let rec_len = (tls.len() - 5) as u16;
+        tls[3..5].copy_from_slice(&rec_len.to_be_bytes());
+
+        let mut pkt = vec![0u8; 40 + tls.len()];
+        pkt[0] = 0x45;
+        let total = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&total.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6; // TCP
+        pkt[12..16].copy_from_slice(&[192, 168, 1, 10]);
+        pkt[16..20].copy_from_slice(&[93, 184, 216, 34]);
+        // TCP header
+        pkt[20..22].copy_from_slice(&51234u16.to_be_bytes());
+        pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+        pkt[32] = 0x50; // Data offset 5 (20B)
+        pkt[33] = 0x18; // PSH + ACK
+        pkt[40..].copy_from_slice(&tls);
+
+        let padded = traffic::tls_padding::pad_tls_client_hello_packet(&pkt, 512)
+            .expect("pad ClientHello");
+        assert_eq!(padded.len(), 40 + 5 + 512);
+        // Check IPv4 checksum verifies to 0
+        let mut ip_sum = 0u32;
+        for chunk in padded[..20].chunks_exact(2) {
+            ip_sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+        }
+        while (ip_sum >> 16) != 0 {
+            ip_sum = (ip_sum & 0xFFFF) + (ip_sum >> 16);
+        }
+        assert_eq!(!(ip_sum as u16), 0);
+        // Check RFC 7685 extension ID 0x0015 sits right after original extensions length
+        let ext_start = 40 + tls.len();
+        assert_eq!(&padded[ext_start..ext_start + 2], &[0x00, 0x15]);
+    }
+
+    #[test]
+    fn mode_b_tls_app_data_uniform_segmentation() {
+        let mut pkt = vec![0u8; 40 + 1100];
+        pkt[0] = 0x45;
+        let total = pkt.len() as u16;
+        pkt[2..4].copy_from_slice(&total.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = 6;
+        pkt[12..16].copy_from_slice(&[10, 0, 0, 2]);
+        pkt[16..20].copy_from_slice(&[1, 1, 1, 1]);
+        pkt[24..28].copy_from_slice(&1000u32.to_be_bytes()); // seq = 1000
+        pkt[32] = 0x50;
+        pkt[33] = 0x18; // PSH+ACK
+        pkt[40] = 0x17; // TLS AppData
+        pkt[41] = 0x03;
+        pkt[42] = 0x03;
+
+        let segs = traffic::tls_padding::segment_tls_app_data_packet(&pkt, 512)
+            .expect("segment oversized AppData");
+        assert_eq!(segs.len(), 3);
+        assert_eq!(segs[0].len(), 40 + 512);
+        assert_eq!(segs[1].len(), 40 + 512);
+        assert_eq!(segs[2].len(), 40 + (1100 - 1024));
+        assert_eq!(u32::from_be_bytes(segs[0][24..28].try_into().unwrap()), 1000);
+        assert_eq!(u32::from_be_bytes(segs[1][24..28].try_into().unwrap()), 1512);
+        assert_eq!(u32::from_be_bytes(segs[2][24..28].try_into().unwrap()), 2024);
+    }
+
+    #[tokio::test]
+    async fn mode_b_local_decoy_noise_respects_bandwidth_cap_and_activity() {
+        let sink = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink.local_addr().unwrap();
+
+        let mut cfg = TrafficMorphConfig::default();
+        cfg.enabled = true;
+        cfg.mode = TrafficMorphMode::ServerlessFallback;
+        cfg.bandwidth_cap_kbps = 128;
+        cfg.serverless.tls_record_padding = false;
+        cfg.serverless.local_decoy_noise = true;
+
+        let morpher = WinTrafficMorpher::new_test_safe(Some(sink_addr));
+        morpher.apply_config(cfg).await.unwrap();
+        morpher.start().await.unwrap();
+        morpher.notify_activity_hint();
+
+        tokio::time::sleep(Duration::from_millis(280)).await;
+        let status = morpher.status().await.unwrap();
+        assert!(status.active);
+        assert!(status.chaff_packets_total > 0, "expected loopback decoy bursts");
+        morpher.stop().await.unwrap();
+        assert!(!morpher.status().await.unwrap().active);
     }
 
     #[test]

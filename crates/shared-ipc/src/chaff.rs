@@ -16,6 +16,90 @@ pub const CHAFF_HEADER_LEN: usize = 4;
 /// Default fixed packet size buckets (bytes) for Mode A traffic morphing.
 pub const DEFAULT_BUCKETS: [u16; 2] = [512, 1400];
 
+/// Inner tunnel UDP port carrying Zero-Silhouette fixed-bucket chaff/real frames.
+pub const CHAFF_INNER_UDP_PORT: u16 = 51821;
+
+/// Compute the standard RFC 791 IPv4 header checksum.
+pub fn ipv4_header_checksum(header: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < header.len() {
+        // Skip checksum field bytes 10..12 if caller passes raw 20B+ header with zeroed checksum
+        let word = u16::from_be_bytes([header[i], header[i + 1]]) as u32;
+        sum = sum.wrapping_add(word);
+        i += 2;
+    }
+    if i < header.len() {
+        sum = sum.wrapping_add((header[i] as u32) << 8);
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Encapsulate a fixed-size Mode A frame inside a valid IPv4/UDP packet so `boringtun`
+/// routes it seamlessly across the WireGuard tunnel.
+pub fn wrap_chaff_in_ipv4_udp(
+    frame: &[u8],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+) -> Vec<u8> {
+    let udp_len = (8 + frame.len()) as u16;
+    let total_len = (20 + udp_len as usize) as u16;
+    let mut pkt = vec![0u8; total_len as usize];
+
+    // IPv4 header (20 bytes)
+    pkt[0] = 0x45; // Version 4, IHL 5 (20 bytes)
+    pkt[1] = 0x00;
+    pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+    pkt[4..6].copy_from_slice(&0u16.to_be_bytes()); // Identification
+    pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // Don't Fragment
+    pkt[8] = 64; // TTL
+    pkt[9] = 17; // Protocol: UDP
+    pkt[10..12].copy_from_slice(&0u16.to_be_bytes());
+    pkt[12..16].copy_from_slice(&src_ip);
+    pkt[16..20].copy_from_slice(&dst_ip);
+    let csum = ipv4_header_checksum(&pkt[..20]);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+
+    // UDP header (8 bytes; checksum 0 allowed for IPv4 UDP)
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..26].copy_from_slice(&udp_len.to_be_bytes());
+    pkt[26..28].copy_from_slice(&0u16.to_be_bytes());
+    pkt[28..].copy_from_slice(frame);
+    pkt
+}
+
+/// Extract the UDP payload carrying a Mode A frame from an inner IPv4/UDP packet.
+pub fn unwrap_chaff_from_ipv4_udp(ip_pkt: &[u8]) -> Option<&[u8]> {
+    if ip_pkt.len() < 28 {
+        return None;
+    }
+    if (ip_pkt[0] >> 4) != 4 {
+        return None;
+    }
+    let ihl = ((ip_pkt[0] & 0x0F) as usize) * 4;
+    if ihl < 20 || ip_pkt.len() < ihl + 8 {
+        return None;
+    }
+    if ip_pkt[9] != 17 {
+        return None;
+    }
+    let total_len = u16::from_be_bytes([ip_pkt[2], ip_pkt[3]]) as usize;
+    if total_len < ihl + 8 || total_len > ip_pkt.len() {
+        return None;
+    }
+    let udp_len = u16::from_be_bytes([ip_pkt[ihl + 4], ip_pkt[ihl + 5]]) as usize;
+    if udp_len < 8 || ihl + udp_len > total_len {
+        return None;
+    }
+    Some(&ip_pkt[ihl + 8..ihl + udp_len])
+}
+
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum ChaffError {
     #[error("no bucket sizes configured")]

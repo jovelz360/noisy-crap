@@ -1,0 +1,20 @@
+[Unit]
+Description=Noisy Crap Zero-Silhouette VPS Chaff Stripper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/noisy-crap/stripper.env
+ExecStart=/usr/local/bin/noisy-crap-vps-stripper --listen 0.0.0.0:51820 --private-key-file /etc/noisy-crap/server.key
+Restart=on-failure
+RestartSec=3
+DynamicUser=yes
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

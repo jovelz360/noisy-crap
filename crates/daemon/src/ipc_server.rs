@@ -369,7 +369,7 @@ mod tests {
             os_name: "windows".to_string(),
             em_shield: Arc::new(WinEmShield::default()),
             rf_controller: Arc::new(WinRfController::new_test_safe()),
-            traffic_morpher: Arc::new(WinTrafficMorpher::default()),
+            traffic_morpher: Arc::new(WinTrafficMorpher::new_test_safe(None)),
             bluetooth_guard: Arc::new(WinBluetoothGuard::new_test_safe()),
             window_watcher: Arc::new(WinWindowWatcher::default()),
         };

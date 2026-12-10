@@ -984,7 +984,7 @@ mod tests {
         }));
         let ww = Arc::new(MockWindowWatcher::new(None));
         let em = Arc::new(WinEmShield::default());
-        let tm = Arc::new(WinTrafficMorpher::default());
+        let tm = Arc::new(WinTrafficMorpher::new_test_safe(None));
         let bt = Arc::new(WinBluetoothGuard::new_test_safe());
 
         let backend = PlatformBackend {

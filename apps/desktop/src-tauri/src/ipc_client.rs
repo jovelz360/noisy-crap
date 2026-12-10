@@ -3,8 +3,12 @@ use std::time::Duration;
 
 use noisy_crap_ipc::{
     decode_frame, encode_frame, CodecError, IpcEnvelope, IpcEvent, IpcMessage, IpcRequest,
-    IpcResponse, DEFAULT_LINUX_SOCKET, DEFAULT_WINDOWS_PIPE, PROTOCOL_VERSION,
+    IpcResponse, PROTOCOL_VERSION,
 };
+#[cfg(not(target_os = "windows"))]
+use noisy_crap_ipc::DEFAULT_LINUX_SOCKET;
+#[cfg(target_os = "windows")]
+use noisy_crap_ipc::DEFAULT_WINDOWS_PIPE;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
