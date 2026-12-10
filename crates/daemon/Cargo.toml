@@ -1,0 +1,20 @@
+[package]
+name = "noisy-crap-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+noisy-crap-ipc.workspace = true
+noisy-crap-core.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+noisy-crap-win.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+noisy-crap-linux.workspace = true

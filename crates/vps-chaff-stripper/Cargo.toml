@@ -1,0 +1,14 @@
+[package]
+name = "noisy-crap-vps-stripper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+noisy-crap-ipc.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
