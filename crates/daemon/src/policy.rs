@@ -3,10 +3,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use noisy_crap_core::{PlatformBackend, PlatformError};
 use noisy_crap_ipc::{
-    ActiveWindowInfo, AlertSeverity, AppConfig, BluetoothConfig, DaemonStateSnapshot,
-    EmShieldConfig, IpcEvent, OverlayTarget, OverlayTargetMode, PlatformCapabilities, PowerStep,
-    SecurityLevel, SecurityMode, SensitiveAppRule, TelemetrySnapshot, TrafficMorphConfig,
-    TransitionReason, TxPowerTarget, WifiConfig, WifiEncryption, WifiMetrics,
+    ActiveWindowInfo, AlertSeverity, AppConfig, BluetoothConfig, BluetoothRadioState,
+    DaemonStateSnapshot, EmShieldConfig, IpcEvent, OverlayTarget, OverlayTargetMode,
+    PlatformCapabilities, PowerStep, SecurityLevel, SecurityMode, SensitiveAppRule,
+    TelemetrySnapshot, TrafficMorphConfig, TransitionReason, TxPowerTarget, WifiConfig,
+    WifiEncryption, WifiMetrics,
 };
 use tokio::sync::{broadcast, Mutex, RwLock};
 use tracing::{debug, info, warn};
@@ -403,6 +404,22 @@ impl DaemonController {
             }
         }
 
+        // Enforce Bluetooth idle auto-sleep when adapter is idle with zero connections
+        if cfg.bluetooth.auto_sleep_idle {
+            if let Ok(bt_status) = self.backend.bluetooth_guard.status().await {
+                if bt_status.active_connections == 0
+                    && bt_status.pairing_window_remaining_secs.is_none()
+                    && bt_status.radio_state != BluetoothRadioState::OffOrAsleep
+                    && bt_status.radio_state != BluetoothRadioState::Unavailable
+                    && bt_status.idle_seconds >= cfg.bluetooth.idle_timeout_secs
+                {
+                    if let Err(err) = self.backend.bluetooth_guard.set_radio_sleep(true).await {
+                        debug!(error = %err, "bluetooth idle auto-sleep failed");
+                    }
+                }
+            }
+        }
+
         // Check encryption alerts (emit only on new alert condition)
         let next_alert = check_encryption_alert(&wifi);
         let next_alert_key = next_alert
@@ -794,7 +811,7 @@ mod tests {
         fn new(metrics: WifiMetrics) -> Self {
             Self {
                 metrics: std::sync::Mutex::new(metrics),
-                inner: WinRfController::default(),
+                inner: WinRfController::new_test_safe(),
             }
         }
         fn set_metrics(&self, m: WifiMetrics) {
@@ -968,7 +985,7 @@ mod tests {
         let ww = Arc::new(MockWindowWatcher::new(None));
         let em = Arc::new(WinEmShield::default());
         let tm = Arc::new(WinTrafficMorpher::default());
-        let bt = Arc::new(WinBluetoothGuard::default());
+        let bt = Arc::new(WinBluetoothGuard::new_test_safe());
 
         let backend = PlatformBackend {
             os_name: "windows".to_string(),

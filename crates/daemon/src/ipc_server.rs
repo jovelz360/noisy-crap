@@ -295,7 +295,9 @@ mod tests {
     use noisy_crap_ipc::{
         BluetoothRadioState, SecurityLevel, SecurityMode, SensitiveAppRule, WifiBandPreference,
     };
-    use noisy_crap_win::build_windows_backend;
+    use noisy_crap_win::{
+        WinBluetoothGuard, WinEmShield, WinRfController, WinTrafficMorpher, WinWindowWatcher,
+    };
     use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
 
     use super::*;
@@ -363,7 +365,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         let store = ConfigStore::new(dir.join("config.json"));
-        let controller = DaemonController::new(build_windows_backend(), store);
+        let backend = noisy_crap_core::PlatformBackend {
+            os_name: "windows".to_string(),
+            em_shield: Arc::new(WinEmShield::default()),
+            rf_controller: Arc::new(WinRfController::new_test_safe()),
+            traffic_morpher: Arc::new(WinTrafficMorpher::default()),
+            bluetooth_guard: Arc::new(WinBluetoothGuard::new_test_safe()),
+            window_watcher: Arc::new(WinWindowWatcher::default()),
+        };
+        let controller = DaemonController::new(backend, store);
         controller.initialize().await;
 
         let (sd_tx, sd_rx) = watch::channel(false);

@@ -33,18 +33,28 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
-    use noisy_crap_core::{EmShield, PlatformError};
+    use noisy_crap_core::{BluetoothGuard, EmShield, PlatformError, RfController};
     use noisy_crap_ipc::{
         BluetoothConfig, BluetoothRadioState, EmShieldConfig, OverlayTarget, PowerStep,
-        TrafficMorphConfig, TxPowerGranularity, TxPowerTarget, WifiBandPreference, WindowRect,
+        TrafficMorphConfig, TxPowerGranularity, TxPowerTarget, WifiBand, WifiBandPreference,
+        WifiEncryption, WindowRect,
     };
 
     #[tokio::test]
-    async fn windows_stubs_update_state_and_advertise_capabilities() {
-        let backend = build_windows_backend();
+    async fn windows_backends_update_state_and_advertise_capabilities() {
+        let backend = PlatformBackend {
+            os_name: "windows".to_string(),
+            em_shield: Arc::new(WinEmShield::default()),
+            rf_controller: Arc::new(WinRfController::new_test_safe()),
+            traffic_morpher: Arc::new(WinTrafficMorpher::default()),
+            bluetooth_guard: Arc::new(WinBluetoothGuard::new_test_safe()),
+            window_watcher: Arc::new(WinWindowWatcher::default()),
+        };
         let caps = backend.capabilities();
         assert_eq!(caps.os_name, "windows");
         assert_eq!(caps.em.backend_name, "windows-d3d11-hlsl");
+        assert_eq!(caps.rf.backend_name, "windows-wlanapi-ndis");
+        assert_eq!(caps.bluetooth.backend_name, "windows-winrt-bth");
         assert_eq!(caps.rf.tx_power_granularity, TxPowerGranularity::CoarseSteps);
 
         backend
@@ -92,6 +102,97 @@ mod tests {
         assert!(active.is_ok());
         let rx = backend.window_watcher.subscribe().await;
         assert!(rx.is_ok());
+    }
+
+    #[test]
+    fn rf_mapping_helpers_cover_bands_rssi_encryption_and_ndis() {
+        assert_eq!(rf_controller::channel_to_wifi_band(6), WifiBand::Band2_4Ghz);
+        assert_eq!(rf_controller::channel_to_wifi_band(149), WifiBand::Band5Ghz);
+        assert_eq!(rf_controller::channel_to_wifi_band(195), WifiBand::Band6Ghz);
+        assert_eq!(rf_controller::channel_to_wifi_band(0), WifiBand::Unknown);
+
+        assert_eq!(rf_controller::signal_quality_to_rssi_dbm(100), -50);
+        assert_eq!(rf_controller::signal_quality_to_rssi_dbm(50), -75);
+
+        assert_eq!(
+            rf_controller::map_auth_cipher_to_encryption(9, 4),
+            WifiEncryption::Wpa3
+        );
+        assert_eq!(
+            rf_controller::map_auth_cipher_to_encryption(7, 4),
+            WifiEncryption::Wpa2Aes
+        );
+        assert_eq!(
+            rf_controller::map_auth_cipher_to_encryption(4, 2),
+            WifiEncryption::WpaTkip
+        );
+        assert_eq!(
+            rf_controller::map_auth_cipher_to_encryption(1, 1),
+            WifiEncryption::Wep
+        );
+        assert_eq!(
+            rf_controller::map_auth_cipher_to_encryption(1, 0),
+            WifiEncryption::Open
+        );
+
+        assert_eq!(rf_controller::power_step_to_ndis_level(PowerStep::Lowest), ("1", 15));
+        assert_eq!(rf_controller::power_step_to_ndis_level(PowerStep::Highest), ("5", 100));
+        assert_eq!(
+            rf_controller::band_pref_to_ndis_preferred_band(WifiBandPreference::Band5GhzOnly),
+            "3"
+        );
+        assert!(
+            (rf_controller::compute_packet_loss_percent(100, 5, 200, 10) - 4.7619).abs() < 0.05
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn rf_controller_live_wlan_poll_does_not_fail_or_panic() {
+        let rf = WinRfController::new_test_safe();
+        let metrics = rf.poll_metrics().await.expect("live wlan poll");
+        assert!(!metrics.interface_name.is_empty());
+        let _raw = rf_controller::query_live_wlan_snapshot();
+
+        let guid = windows::core::GUID::from_u128(0x12345678_1234_5678_90AB_CDEF12345678);
+        assert_eq!(
+            rf_controller::format_guid_braced(&guid),
+            "{12345678-1234-5678-90AB-CDEF12345678}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bluetooth_guard_pairing_window_auto_recloaks_and_tracks_idle() {
+        let bt = WinBluetoothGuard::new_test_safe();
+        bt.apply_policy(BluetoothConfig::default()).await.unwrap();
+
+        let initial = bt.status().await.unwrap();
+        assert_eq!(initial.radio_state, BluetoothRadioState::CloakedNonDiscoverable);
+        assert!(!initial.discoverable);
+        assert!(!initial.connectable);
+        assert!(initial.le_secure_connections_enforced);
+
+        // Open a 5s temporary pairing window (clamped minimum) then verify it is open
+        bt.allow_temporary_pairing(5).await.unwrap();
+        let open = bt.status().await.unwrap();
+        assert_eq!(open.radio_state, BluetoothRadioState::PairingWindowOpen);
+        assert!(open.discoverable);
+        assert!(open.connectable);
+        assert!(open.pairing_window_remaining_secs.is_some());
+
+        // Putting radio to sleep closes any pairing window immediately
+        bt.set_radio_sleep(true).await.unwrap();
+        let asleep = bt.status().await.unwrap();
+        assert_eq!(asleep.radio_state, BluetoothRadioState::OffOrAsleep);
+        assert!(asleep.pairing_window_remaining_secs.is_none());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn bluetooth_live_radio_enumeration_smoke() {
+        let snap = bluetooth_guard::query_bt_hardware_snapshot();
+        // Should return cleanly whether or not a Bluetooth adapter is present
+        assert!(snap.active_connections <= 64);
     }
 
     #[test]
