@@ -137,6 +137,34 @@ pub fn select_tx_power_step(
     }
 }
 
+/// Pure RSSI-guided exact dBm selector for Linux `nl80211` continuous TX power control.
+pub fn select_tx_power_dbm(
+    rssi_dbm: i32,
+    packet_loss_percent: f32,
+    rssi_floor_dbm: i32,
+    min_dbm: i32,
+    max_dbm: i32,
+) -> i32 {
+    let lo = min_dbm.min(max_dbm);
+    let hi = min_dbm.max(max_dbm);
+    if packet_loss_percent > 2.0 || rssi_dbm < rssi_floor_dbm {
+        return hi;
+    }
+    let headroom = rssi_dbm - rssi_floor_dbm;
+    let target = if headroom >= 28 {
+        lo
+    } else if headroom >= 20 {
+        lo + (hi - lo) / 4
+    } else if headroom >= 12 {
+        lo + (hi - lo) / 2
+    } else if headroom >= 4 {
+        lo + ((hi - lo) * 3) / 4
+    } else {
+        hi
+    };
+    target.clamp(lo, hi)
+}
+
 /// Evaluate active Wi-Fi encryption policy and emit an alert descriptor for weak links.
 pub fn check_encryption_alert(
     wifi: &WifiMetrics,
@@ -338,25 +366,60 @@ impl DaemonController {
         }
 
         if cfg.wifi.dynamic_tx_power {
-            let target_step = if level1_or_higher {
-                match wifi.rssi_dbm {
-                    Some(rssi) => {
-                        select_tx_power_step(rssi, wifi.packet_loss_percent, cfg.wifi.rssi_floor_dbm)
+            match self.capabilities.rf.tx_power_granularity {
+                noisy_crap_ipc::TxPowerGranularity::ExactDbm => {
+                    let min_dbm = self.capabilities.rf.min_dbm.unwrap_or(1);
+                    let max_dbm = self.capabilities.rf.max_dbm.unwrap_or(20);
+                    let target_dbm = if level1_or_higher {
+                        match wifi.rssi_dbm {
+                            Some(rssi) => select_tx_power_dbm(
+                                rssi,
+                                wifi.packet_loss_percent,
+                                cfg.wifi.rssi_floor_dbm,
+                                min_dbm,
+                                max_dbm,
+                            ),
+                            None => (min_dbm + max_dbm) / 2,
+                        }
+                    } else {
+                        max_dbm
+                    };
+                    if wifi.tx_power.exact_dbm != Some(target_dbm) {
+                        if let Err(err) = self
+                            .backend
+                            .rf_controller
+                            .set_tx_power(TxPowerTarget::ExactDbm(target_dbm))
+                            .await
+                        {
+                            debug!(error = %err, "set_tx_power(ExactDbm) failed");
+                        }
                     }
-                    None => PowerStep::Medium,
                 }
-            } else {
-                PowerStep::Highest
-            };
-            if wifi.tx_power.step != target_step {
-                if let Err(err) = self
-                    .backend
-                    .rf_controller
-                    .set_tx_power(TxPowerTarget::Step(target_step))
-                    .await
-                {
-                    debug!(error = %err, "set_tx_power failed");
+                noisy_crap_ipc::TxPowerGranularity::CoarseSteps => {
+                    let target_step = if level1_or_higher {
+                        match wifi.rssi_dbm {
+                            Some(rssi) => select_tx_power_step(
+                                rssi,
+                                wifi.packet_loss_percent,
+                                cfg.wifi.rssi_floor_dbm,
+                            ),
+                            None => PowerStep::Medium,
+                        }
+                    } else {
+                        PowerStep::Highest
+                    };
+                    if wifi.tx_power.step != target_step {
+                        if let Err(err) = self
+                            .backend
+                            .rf_controller
+                            .set_tx_power(TxPowerTarget::Step(target_step))
+                            .await
+                        {
+                            debug!(error = %err, "set_tx_power(Step) failed");
+                        }
+                    }
                 }
+                noisy_crap_ipc::TxPowerGranularity::Unsupported => {}
             }
         }
 
@@ -1011,6 +1074,12 @@ mod tests {
         assert_eq!(select_tx_power_step(-70, 0.0, -72), PowerStep::MediumHigh);
         assert_eq!(select_tx_power_step(-76, 0.0, -72), PowerStep::Highest);
         assert_eq!(select_tx_power_step(-40, 3.5, -72), PowerStep::Highest);
+
+        assert_eq!(select_tx_power_dbm(-42, 0.0, -72, 1, 20), 1);
+        assert_eq!(select_tx_power_dbm(-50, 0.0, -72, 1, 20), 5);
+        assert_eq!(select_tx_power_dbm(-60, 0.0, -72, 1, 20), 10);
+        assert_eq!(select_tx_power_dbm(-80, 0.0, -72, 1, 20), 20);
+        assert_eq!(select_tx_power_dbm(-42, 3.0, -72, 1, 20), 20);
 
         let open_wifi = WifiMetrics {
             connected: true,

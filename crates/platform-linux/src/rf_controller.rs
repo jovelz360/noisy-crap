@@ -1,38 +1,216 @@
+use std::sync::{Arc, Mutex};
+
 use async_trait::async_trait;
-use noisy_crap_core::{PlatformError, PlatformResult, RfController};
+#[cfg(target_os = "linux")]
+use noisy_crap_core::PlatformError;
+use noisy_crap_core::{PlatformResult, RfController};
 use noisy_crap_ipc::{
     RfCapabilities, TxPowerGranularity, TxPowerState, TxPowerTarget, WifiBandPreference,
     WifiMetrics,
 };
+use tracing::{debug, info};
 
-fn unsupported() -> PlatformError {
-    PlatformError::UnsupportedCapability("Linux backend scheduled for Release 2".to_string())
+use crate::nl80211::{
+    compute_packet_loss_percent, dbm_to_power_step, power_step_to_dbm,
+};
+
+#[derive(Debug, Default)]
+struct PrevCounters {
+    tx: u32,
+    failed: u32,
+    initialized: bool,
 }
 
-/// Linux Release 2 RF Controller stub (`nl80211` granular dBm TX power & band lock).
-#[derive(Debug, Default)]
-pub struct LinuxRfController;
+#[derive(Debug)]
+struct State {
+    metrics: WifiMetrics,
+    prev_counters: PrevCounters,
+    hardware_mutations_enabled: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            metrics: WifiMetrics {
+                interface_name: "wlan0".to_string(),
+                tx_power: TxPowerState {
+                    step: noisy_crap_ipc::PowerStep::Highest,
+                    exact_dbm: Some(20),
+                    percent_estimate: 100,
+                },
+                ..WifiMetrics::default()
+            },
+            prev_counters: PrevCounters::default(),
+            hardware_mutations_enabled: true,
+        }
+    }
+}
+
+/// Linux Release 2 RF Controller using direct `nl80211` Generic Netlink sockets for
+/// exact dBm TX power control, strict band locking, scheduled scan suppression, and MAC randomization.
+pub struct LinuxRfController {
+    state: Arc<Mutex<State>>,
+}
+
+impl LinuxRfController {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::default())),
+        }
+    }
+
+    /// Construct a controller safe for automated tests (skips kernel Netlink / wpa_cli mutations).
+    pub fn new_test_safe() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State {
+                hardware_mutations_enabled: false,
+                ..State::default()
+            })),
+        }
+    }
+}
+
+impl Default for LinuxRfController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[async_trait]
 impl RfController for LinuxRfController {
     async fn poll_metrics(&self) -> PlatformResult<WifiMetrics> {
-        Err(unsupported())
+        #[cfg(target_os = "linux")]
+        let live = tokio::task::spawn_blocking(crate::nl80211::live::query_live_linux_wlan_snapshot)
+            .await
+            .map_err(|e| PlatformError::Internal(format!("nl80211 poll join error: {e}")))?;
+        #[cfg(not(target_os = "linux"))]
+        let live: Option<crate::nl80211::LiveLinuxWlanSnapshot> = None;
+
+        let mut guard = self.state.lock().unwrap();
+        if let Some(snap) = live {
+            guard.metrics.interface_name = snap.interface_name;
+            guard.metrics.connected = snap.connected;
+            guard.metrics.ssid = snap.ssid;
+            guard.metrics.bssid = snap.bssid;
+            guard.metrics.rssi_dbm = snap.rssi_dbm;
+            guard.metrics.link_quality_percent = snap.link_quality_percent;
+            guard.metrics.active_band = snap.active_band;
+            guard.metrics.encryption = snap.encryption;
+            if let (Some(tx), Some(fail)) = (snap.tx_packets, snap.tx_failed) {
+                if guard.prev_counters.initialized && tx >= guard.prev_counters.tx {
+                    guard.metrics.packet_loss_percent = compute_packet_loss_percent(
+                        guard.prev_counters.tx,
+                        guard.prev_counters.failed,
+                        tx,
+                        fail,
+                    );
+                }
+                guard.prev_counters = PrevCounters {
+                    tx,
+                    failed: fail,
+                    initialized: true,
+                };
+            }
+        }
+        Ok(guard.metrics.clone())
     }
 
-    async fn set_band_preference(&self, _pref: WifiBandPreference) -> PlatformResult<()> {
-        Err(unsupported())
+    async fn set_band_preference(&self, pref: WifiBandPreference) -> PlatformResult<()> {
+        let hardware_mutations = {
+            let mut guard = self.state.lock().unwrap();
+            debug!(?pref, "LinuxRfController::set_band_preference");
+            guard.metrics.band_preference = pref;
+            guard.hardware_mutations_enabled
+        };
+
+        #[cfg(target_os = "linux")]
+        if hardware_mutations {
+            tokio::task::spawn_blocking(move || {
+                crate::nl80211::live::apply_linux_band_preference(pref)
+            })
+            .await
+            .map_err(|e| PlatformError::Internal(format!("band lock join error: {e}")))??;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = hardware_mutations;
+
+        Ok(())
     }
 
-    async fn set_tx_power(&self, _target: TxPowerTarget) -> PlatformResult<TxPowerState> {
-        Err(unsupported())
+    async fn set_tx_power(&self, target: TxPowerTarget) -> PlatformResult<TxPowerState> {
+        let dbm = match target {
+            TxPowerTarget::ExactDbm(dbm) => dbm.clamp(1, 20),
+            TxPowerTarget::Step(step) => power_step_to_dbm(step),
+        };
+        let (step, percent_estimate) = dbm_to_power_step(dbm);
+        let next = TxPowerState {
+            step,
+            exact_dbm: Some(dbm),
+            percent_estimate,
+        };
+
+        let hardware_mutations = {
+            let mut guard = self.state.lock().unwrap();
+            debug!(dbm, ?step, "LinuxRfController::set_tx_power");
+            guard.metrics.tx_power = next.clone();
+            guard.hardware_mutations_enabled
+        };
+
+        #[cfg(target_os = "linux")]
+        if hardware_mutations {
+            tokio::task::spawn_blocking(move || crate::nl80211::live::apply_nl80211_tx_power_dbm(dbm))
+                .await
+                .map_err(|e| PlatformError::Internal(format!("nl80211 TX power join error: {e}")))??;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = hardware_mutations;
+
+        Ok(next)
     }
 
-    async fn set_probe_suppression(&self, _enabled: bool) -> PlatformResult<()> {
-        Err(unsupported())
+    async fn set_probe_suppression(&self, enabled: bool) -> PlatformResult<()> {
+        let hardware_mutations = {
+            let mut guard = self.state.lock().unwrap();
+            debug!(enabled, "LinuxRfController::set_probe_suppression");
+            guard.metrics.probe_suppression_active = enabled;
+            guard.hardware_mutations_enabled
+        };
+
+        #[cfg(target_os = "linux")]
+        if hardware_mutations {
+            tokio::task::spawn_blocking(move || {
+                crate::nl80211::live::apply_nl80211_probe_suppression(enabled)
+            })
+            .await
+            .map_err(|e| PlatformError::Internal(format!("probe suppress join error: {e}")))??;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = hardware_mutations;
+
+        info!(enabled, "updated Linux Wi-Fi probe suppression");
+        Ok(())
     }
 
-    async fn set_mac_randomization(&self, _enabled: bool) -> PlatformResult<()> {
-        Err(unsupported())
+    async fn set_mac_randomization(&self, enabled: bool) -> PlatformResult<()> {
+        let hardware_mutations = {
+            let mut guard = self.state.lock().unwrap();
+            debug!(enabled, "LinuxRfController::set_mac_randomization");
+            guard.metrics.mac_randomization_active = enabled;
+            guard.hardware_mutations_enabled
+        };
+
+        #[cfg(target_os = "linux")]
+        if hardware_mutations {
+            tokio::task::spawn_blocking(move || {
+                crate::nl80211::live::apply_linux_mac_randomization(enabled)
+            })
+            .await
+            .map_err(|e| PlatformError::Internal(format!("MAC rand join error: {e}")))??;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = hardware_mutations;
+
+        Ok(())
     }
 
     fn capabilities(&self) -> RfCapabilities {
@@ -43,7 +221,7 @@ impl RfController for LinuxRfController {
             band_locking_supported: true,
             probe_suppression_supported: true,
             mac_randomization_supported: true,
-            backend_name: "linux-nl80211-stub".to_string(),
+            backend_name: "linux-nl80211".to_string(),
         }
     }
 }
