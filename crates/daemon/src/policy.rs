@@ -727,7 +727,44 @@ fn read_process_ram_mb() -> f32 {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+/// Parse Linux `/proc/self/status` `VmRSS` line into MiB.
+pub fn parse_proc_status_vmrss_mb(raw: &str) -> Option<f32> {
+    for line in raw.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return Some((kb as f64 / 1024.0) as f32);
+        }
+    }
+    None
+}
+
+/// Parse Linux `/proc/self/stat` `(utime + stime)` clock ticks into 100ns units.
+pub fn parse_proc_stat_cpu_100ns(raw: &str, ticks_per_sec: u64) -> Option<u64> {
+    let rparen = raw.rfind(')')?;
+    let after_comm = raw.get(rparen + 1..)?.trim_start();
+    let fields: Vec<&str> = after_comm.split_whitespace().collect();
+    // Fields after `(comm)` start at index 0 = `state` (#3 overall):
+    // #14 `utime` -> index 11, #15 `stime` -> index 12.
+    let utime = fields.get(11)?.parse::<u64>().ok()?;
+    let stime = fields.get(12)?.parse::<u64>().ok()?;
+    let hz = ticks_per_sec.max(1);
+    Some(
+        utime
+            .saturating_add(stime)
+            .saturating_mul(10_000_000)
+            / hz,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_ram_mb() -> f32 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|raw| parse_proc_status_vmrss_mb(&raw))
+        .unwrap_or(0.0)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn read_process_ram_mb() -> f32 {
     0.0
 }
@@ -762,7 +799,15 @@ fn read_process_cpu_100ns() -> Option<u64> {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "linux")]
+fn read_process_cpu_100ns() -> Option<u64> {
+    // Standard Linux USER_HZ is 100 ticks/sec across x86_64/arm64 kernels.
+    const LINUX_USER_HZ: u64 = 100;
+    let raw = std::fs::read_to_string("/proc/self/stat").ok()?;
+    parse_proc_stat_cpu_100ns(&raw, LINUX_USER_HZ)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn read_process_cpu_100ns() -> Option<u64> {
     None
 }
@@ -770,18 +815,24 @@ fn read_process_cpu_100ns() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "windows")]
     use async_trait::async_trait;
+    #[cfg(target_os = "windows")]
     use noisy_crap_core::{PlatformResult, RfController, WindowWatcher};
     use noisy_crap_ipc::{WindowRect, WifiBand};
+    #[cfg(target_os = "windows")]
     use noisy_crap_win::{
         WinBluetoothGuard, WinEmShield, WinRfController, WinTrafficMorpher,
     };
+    #[cfg(target_os = "windows")]
     use tokio::sync::watch;
 
+    #[cfg(target_os = "windows")]
     struct MockWindowWatcher {
         tx: watch::Sender<Option<ActiveWindowInfo>>,
     }
 
+    #[cfg(target_os = "windows")]
     impl MockWindowWatcher {
         fn new(initial: Option<ActiveWindowInfo>) -> Self {
             let (tx, _) = watch::channel(initial);
@@ -792,6 +843,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
     #[async_trait]
     impl WindowWatcher for MockWindowWatcher {
         async fn active_window(&self) -> PlatformResult<Option<ActiveWindowInfo>> {
@@ -802,11 +854,13 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
     struct MockRfController {
         metrics: std::sync::Mutex<WifiMetrics>,
         inner: WinRfController,
     }
 
+    #[cfg(target_os = "windows")]
     impl MockRfController {
         fn new(metrics: WifiMetrics) -> Self {
             Self {
@@ -819,6 +873,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "windows")]
     #[async_trait]
     impl RfController for MockRfController {
         async fn poll_metrics(&self) -> PlatformResult<WifiMetrics> {
@@ -969,6 +1024,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn linux_proc_status_and_stat_parsers_handle_spaces() {
+        let status = "Name:\tnoisy-crap\nVmSize:\t  102400 kB\nVmRSS:\t   20480 kB\nThreads:\t4\n";
+        let ram = parse_proc_status_vmrss_mb(status).expect("parse VmRSS");
+        assert!((ram - 20.0).abs() < 0.01);
+
+        let stat = "1234 (noisy crap) S 1 1234 1234 0 -1 4194304 100 0 0 0 150 50 0 0 20 0 4 0 500 1000 5000";
+        let cpu = parse_proc_stat_cpu_100ns(stat, 100).expect("parse /proc/stat");
+        // 150 + 50 = 200 ticks at 100 Hz = 2.0 seconds = 20_000_000 * 100ns
+        assert_eq!(cpu, 20_000_000);
+    }
+
+    #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn controller_reconciles_subsystems_across_levels() {
         let dir = std::env::temp_dir().join(format!("noisy-crap-policy-{}", std::process::id()));

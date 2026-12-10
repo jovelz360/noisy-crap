@@ -68,13 +68,70 @@ pub async fn run_ipc_server(
     Ok(())
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(unix)]
+pub async fn run_ipc_server(
+    endpoint: String,
+    controller: Arc<DaemonController>,
+    mut shutdown: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use tokio::net::UnixListener;
+
+    let sock_path = Path::new(&endpoint);
+    if let Some(parent) = sock_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    if sock_path.exists() {
+        let _ = std::fs::remove_file(sock_path);
+    }
+
+    let listener = UnixListener::bind(sock_path)?;
+    let mode = std::env::var("NOISY_CRAP_SOCKET_MODE")
+        .ok()
+        .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0o"), 8).ok())
+        .unwrap_or(0o660);
+    std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(mode))?;
+
+    info!(%endpoint, mode = format_args!("{mode:o}"), "Linux Unix Domain Socket IPC server listening");
+
+    loop {
+        tokio::select! {
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    info!("IPC server shutting down");
+                    break;
+                }
+            }
+            accept_res = listener.accept() => {
+                match accept_res {
+                    Ok((stream, _addr)) => {
+                        let ctrl = Arc::clone(&controller);
+                        let sd = shutdown.clone();
+                        tokio::spawn(async move {
+                            handle_client(stream, ctrl, sd).await;
+                        });
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Unix Domain Socket accept failed");
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(sock_path);
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "windows", unix)))]
 pub async fn run_ipc_server(
     _endpoint: String,
     _controller: Arc<DaemonController>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    // Release 2 (Stage 2.1) implements the Unix Domain Socket server.
     while !*shutdown.borrow() {
         if shutdown.changed().await.is_err() {
             break;
@@ -547,6 +604,136 @@ mod tests {
         let _ = sd_tx.send(true);
         drop(client);
         let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use noisy_crap_core::PlatformBackend;
+    use noisy_crap_ipc::{SecurityLevel, SecurityMode};
+    use tokio::net::UnixStream;
+
+    use super::*;
+    use crate::config_store::ConfigStore;
+
+    static SOCK_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    async fn read_envelope(client: &mut UnixStream, buf: &mut Vec<u8>) -> IpcEnvelope {
+        let mut tmp = [0u8; 4096];
+        loop {
+            match decode_frame(buf) {
+                Ok((env, consumed)) => {
+                    buf.drain(..consumed);
+                    return env;
+                }
+                Err(CodecError::IncompleteFrame) => {
+                    let n = client.read(&mut tmp).await.expect("read unix socket");
+                    assert!(n > 0, "unix socket closed unexpectedly");
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(err) => panic!("unexpected decode error: {err}"),
+            }
+        }
+    }
+
+    async fn send_req(
+        client: &mut UnixStream,
+        buf: &mut Vec<u8>,
+        id: u64,
+        req: IpcRequest,
+    ) -> (IpcResponse, Vec<IpcEvent>) {
+        let bytes = encode_frame(&IpcEnvelope::new(id, IpcMessage::Request(req))).unwrap();
+        client.write_all(&bytes).await.unwrap();
+        client.flush().await.unwrap();
+
+        let mut events = Vec::new();
+        loop {
+            let env = tokio::time::timeout(Duration::from_secs(4), read_envelope(client, buf))
+                .await
+                .expect("timed out reading unix socket response");
+            match env.payload {
+                IpcMessage::Response(resp) if env.id == id => return (resp, events),
+                IpcMessage::Event(ev) => events.push(ev),
+                other => panic!("unexpected IPC message: {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unix_socket_end_to_end_requests_and_events() {
+        let seq = SOCK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("noisy-crap-uds-test-{}-{seq}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let endpoint = dir.join("daemon.sock").to_string_lossy().to_string();
+
+        let store = ConfigStore::new(dir.join("config.json"));
+        let backend = PlatformBackend {
+            os_name: "linux".to_string(),
+            ..noisy_crap_linux::build_linux_backend()
+        };
+        let controller = DaemonController::new(backend, store);
+        controller.initialize().await;
+
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let server_task = tokio::spawn(run_ipc_server(
+            endpoint.clone(),
+            Arc::clone(&controller),
+            sd_rx,
+        ));
+
+        let mut client = loop {
+            match UnixStream::connect(&endpoint).await {
+                Ok(c) => break c,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+        let mut buf = Vec::new();
+
+        let (resp, _) = send_req(&mut client, &mut buf, 1, IpcRequest::Ping).await;
+        assert!(matches!(
+            resp,
+            IpcResponse::Pong {
+                protocol_version: PROTOCOL_VERSION,
+                ..
+            }
+        ));
+
+        let (resp, _) = send_req(
+            &mut client,
+            &mut buf,
+            2,
+            IpcRequest::SubscribeEvents {
+                telemetry_interval_ms: 250,
+            },
+        )
+        .await;
+        assert_eq!(resp, IpcResponse::Ack);
+
+        let (resp, mut seen_events) = send_req(
+            &mut client,
+            &mut buf,
+            3,
+            IpcRequest::SetSecurityMode(SecurityMode::ManualOverride(
+                SecurityLevel::Level1PublicShield,
+            )),
+        )
+        .await;
+        assert_eq!(resp, IpcResponse::Ack);
+
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        let (_resp, more_events) = send_req(&mut client, &mut buf, 4, IpcRequest::GetSnapshot).await;
+        seen_events.extend(more_events);
+        assert!(seen_events
+            .iter()
+            .any(|e| matches!(e, IpcEvent::TelemetryTick(_))));
+
+        let _ = sd_tx.send(true);
+        drop(client);
+        let _ = tokio::time::timeout(Duration::from_secs(2), server_task).await;
+        assert!(!std::path::Path::new(&endpoint).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,8 @@
+#[cfg(target_os = "windows")]
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+#[cfg(target_os = "windows")]
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,26 +11,35 @@ use noisy_crap_core::{
     WindowWatcher,
 };
 use noisy_crap_daemon::config_store::ConfigStore;
+#[cfg(target_os = "windows")]
 use noisy_crap_daemon::ipc_server::run_ipc_server;
 use noisy_crap_daemon::policy::DaemonController;
+#[cfg(target_os = "windows")]
 use noisy_crap_ipc::{
-    decode_frame, encode_frame, ActiveWindowInfo, BluetoothCapabilities, BluetoothConfig,
-    BluetoothRadioState, BluetoothStatus, DecoyScope, EmCapabilities, EmShieldConfig, EmShieldStatus,
-    IpcEnvelope, IpcEvent, IpcMessage, IpcRequest, IpcResponse, OverlayTarget, RfCapabilities,
-    SecurityLevel, SecurityMode, ServerlessMorphConfig, TrafficCapabilities, TrafficMorphConfig,
-    TrafficMorphMode, TrafficMorphStatus, TxPowerState, TxPowerTarget, WifiBandPreference,
-    WifiMetrics,
+    decode_frame, encode_frame, DecoyScope, IpcEnvelope, IpcEvent, IpcMessage, IpcRequest,
+    IpcResponse, SecurityLevel, SecurityMode, ServerlessMorphConfig, TrafficMorphMode,
 };
+use noisy_crap_ipc::{
+    ActiveWindowInfo, BluetoothCapabilities, BluetoothConfig, BluetoothRadioState, BluetoothStatus,
+    EmCapabilities, EmShieldConfig, EmShieldStatus, OverlayTarget, RfCapabilities,
+    TrafficCapabilities, TrafficMorphConfig, TrafficMorphStatus, TxPowerState, TxPowerTarget,
+    WifiBandPreference, WifiMetrics,
+};
+#[cfg(target_os = "windows")]
 use noisy_crap_win::{
     WinBluetoothGuard, WinEmShield, WinRfController, WinTrafficMorpher, WinWindowWatcher,
 };
+#[cfg(target_os = "windows")]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(target_os = "windows")]
 use tokio::net::windows::named_pipe::{ClientOptions, NamedPipeClient};
+#[cfg(target_os = "windows")]
 use tokio::net::UdpSocket;
 use tokio::sync::watch;
 
 static E2E_SEQ: AtomicUsize = AtomicUsize::new(1);
 
+#[cfg(target_os = "windows")]
 async fn connect_pipe(endpoint: &str) -> NamedPipeClient {
     for _ in 0..30 {
         match ClientOptions::new().open(endpoint) {
@@ -41,6 +52,7 @@ async fn connect_pipe(endpoint: &str) -> NamedPipeClient {
         .expect("connect to daemon E2E Named Pipe")
 }
 
+#[cfg(target_os = "windows")]
 async fn read_envelope(client: &mut NamedPipeClient, buf: &mut Vec<u8>) -> IpcEnvelope {
     loop {
         if !buf.is_empty() {
@@ -63,6 +75,7 @@ async fn read_envelope(client: &mut NamedPipeClient, buf: &mut Vec<u8>) -> IpcEn
     }
 }
 
+#[cfg(target_os = "windows")]
 async fn send_req(
     client: &mut NamedPipeClient,
     buf: &mut Vec<u8>,
@@ -86,6 +99,7 @@ async fn send_req(
     }
 }
 
+#[cfg(target_os = "windows")]
 #[tokio::test]
 async fn e2e_full_lifecycle_level0_level1_level2_over_named_pipe() {
     let seq = E2E_SEQ.fetch_add(1, Ordering::Relaxed);

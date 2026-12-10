@@ -1,25 +1,27 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+#[cfg(target_os = "windows")]
+mod win_bench {
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
-use noisy_crap_core::PlatformBackend;
-use noisy_crap_daemon::config_store::ConfigStore;
-use noisy_crap_daemon::policy::DaemonController;
-use noisy_crap_ipc::{
-    decode_chaff_frame, decode_frame, encode_frame, encode_real_frame, DecodedChaffFrame,
-    DecoyScope, EmShieldConfig, IpcEnvelope, IpcMessage, IpcRequest, OverlayTargetMode,
-    SecurityLevel, SecurityMode, ServerlessMorphConfig, TrafficMorphConfig, TrafficMorphMode,
-    DEFAULT_BUCKETS,
-};
-use noisy_crap_win::traffic::tls_padding::{
-    compute_ipv4_checksum, compute_tcp_checksum, pad_tls_client_hello_packet,
-};
-use noisy_crap_win::{
-    WinBluetoothGuard, WinEmShield, WinRfController, WinTrafficMorpher, WinWindowWatcher,
-};
-use rand::SeedableRng;
-use rand_chacha::ChaCha20Rng;
-use tokio::net::UdpSocket;
+    use noisy_crap_core::PlatformBackend;
+    use noisy_crap_daemon::config_store::ConfigStore;
+    use noisy_crap_daemon::policy::DaemonController;
+    use noisy_crap_ipc::{
+        decode_chaff_frame, decode_frame, encode_frame, encode_real_frame, DecodedChaffFrame,
+        DecoyScope, EmShieldConfig, IpcEnvelope, IpcMessage, IpcRequest, OverlayTargetMode,
+        SecurityLevel, SecurityMode, ServerlessMorphConfig, TrafficMorphConfig, TrafficMorphMode,
+        DEFAULT_BUCKETS,
+    };
+    use noisy_crap_win::traffic::tls_padding::{
+        compute_ipv4_checksum, compute_tcp_checksum, pad_tls_client_hello_packet,
+    };
+    use noisy_crap_win::{
+        WinBluetoothGuard, WinEmShield, WinRfController, WinTrafficMorpher, WinWindowWatcher,
+    };
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+    use tokio::net::UdpSocket;
 
 #[cfg(target_os = "windows")]
 fn read_process_cpu_100ns() -> Option<u64> {
@@ -189,8 +191,7 @@ fn build_sample_tls_client_hello_ipv4_tcp() -> Vec<u8> {
     pkt
 }
 
-#[tokio::main]
-async fn main() {
+    pub async fn run() {
     let dir = std::env::temp_dir().join(format!("noisy-crap-bench-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
 
@@ -359,5 +360,19 @@ async fn main() {
         s2.cpu_pct < 10.0,
         "Level 2 CPU {:.3}% exceeded < 10.0% target",
         s2.cpu_pct
+    );
+}
+}
+
+#[cfg(target_os = "windows")]
+#[tokio::main]
+async fn main() {
+    win_bench::run().await;
+}
+
+#[cfg(not(target_os = "windows"))]
+fn main() {
+    eprintln!(
+        "noisy-crap-bench Windows profiler requires Windows; Linux Release 2 profiler arrives in Stage 2.5"
     );
 }

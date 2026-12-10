@@ -2223,6 +2223,7 @@ dependencies = [
  "async-trait",
  "noisy-crap-core",
  "noisy-crap-ipc",
+ "serde_json",
  "tokio",
 ]
 

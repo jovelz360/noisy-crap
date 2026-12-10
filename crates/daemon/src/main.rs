@@ -46,7 +46,13 @@ async fn main() {
         return;
     }
 
-    let endpoint = parse_flag_value(&args, "--pipe")
+    let endpoint = parse_flag_value(&args, "--socket")
+        .or_else(|| parse_flag_value(&args, "--pipe"))
+        .or_else(|| {
+            std::env::var("NOISY_CRAP_IPC_ENDPOINT")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
         .unwrap_or_else(|| default_ipc_endpoint().to_string());
     let config_path = parse_flag_value(&args, "--config")
         .map(PathBuf::from)
@@ -131,12 +137,44 @@ async fn main() {
         "noisy-crap-daemon running (Ctrl+C to stop)"
     );
 
-    if let Err(err) = tokio::signal::ctrl_c().await {
-        warn!(error = %err, "failed to listen for Ctrl+C");
-    }
+    wait_for_shutdown_signal().await;
     info!("shutdown signal received");
     let _ = shutdown_tx.send(true);
     let _ = tokio::time::timeout(Duration::from_secs(3), ipc_task).await;
     let _ = tokio::time::timeout(Duration::from_secs(3), monitor_task).await;
     controller.shutdown().await;
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    res = tokio::signal::ctrl_c() => {
+                        if let Err(err) = res {
+                            warn!(error = %err, "failed to listen for SIGINT");
+                        }
+                    }
+                    _ = sigterm.recv() => {
+                        info!("received SIGTERM");
+                    }
+                }
+            }
+            Err(err) => {
+                warn!(error = %err, "failed to register SIGTERM handler; falling back to Ctrl+C");
+                if let Err(err) = tokio::signal::ctrl_c().await {
+                    warn!(error = %err, "failed to listen for Ctrl+C");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        if let Err(err) = tokio::signal::ctrl_c().await {
+            warn!(error = %err, "failed to listen for Ctrl+C");
+        }
+    }
 }

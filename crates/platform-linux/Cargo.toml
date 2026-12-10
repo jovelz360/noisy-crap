@@ -10,3 +10,4 @@ noisy-crap-ipc.workspace = true
 noisy-crap-core.workspace = true
 async-trait.workspace = true
 tokio.workspace = true
+serde_json.workspace = true
