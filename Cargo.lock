@@ -2221,6 +2221,8 @@ name = "noisy-crap-linux"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.23.1",
+ "boringtun",
  "libc",
  "noisy-crap-core",
  "noisy-crap-ipc",
