@@ -2221,10 +2221,14 @@ name = "noisy-crap-linux"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "libc",
  "noisy-crap-core",
  "noisy-crap-ipc",
+ "rand",
+ "rand_chacha",
  "serde_json",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
