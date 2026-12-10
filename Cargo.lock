@@ -1954,6 +1954,7 @@ dependencies = [
 name = "noisy-crap-daemon"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "noisy-crap-core",
  "noisy-crap-ipc",
  "noisy-crap-linux",
@@ -1962,6 +1963,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1973,6 +1975,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "tokio",
 ]
 
 [[package]]
@@ -2017,6 +2020,7 @@ dependencies = [
  "noisy-crap-ipc",
  "tokio",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

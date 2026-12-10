@@ -1,25 +1,1020 @@
-use noisy_crap_ipc::{AppConfig, SecurityLevel, SecurityMode, TransitionReason};
+use std::sync::Arc;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// Context-Aware State Machine (Level 0 Dormant / Level 1 Public Shield / Level 2 Phantom Mode).
-/// Full event-driven transition logic will be wired in Stage 1.2.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct PolicyEngineState {
-    pub active_level: SecurityLevel,
-    pub mode: SecurityMode,
-    pub last_reason: TransitionReason,
+use noisy_crap_core::{PlatformBackend, PlatformError};
+use noisy_crap_ipc::{
+    ActiveWindowInfo, AlertSeverity, AppConfig, BluetoothConfig, DaemonStateSnapshot,
+    EmShieldConfig, IpcEvent, OverlayTarget, OverlayTargetMode, PlatformCapabilities, PowerStep,
+    SecurityLevel, SecurityMode, SensitiveAppRule, TelemetrySnapshot, TrafficMorphConfig,
+    TransitionReason, TxPowerTarget, WifiConfig, WifiEncryption, WifiMetrics,
+};
+use tokio::sync::{broadcast, Mutex, RwLock};
+use tracing::{debug, info, warn};
+
+use crate::config_store::ConfigStore;
+
+/// Check whether `window` matches an enabled sensitive-application rule.
+pub fn matches_sensitive_rule(window: &ActiveWindowInfo, rule: &SensitiveAppRule) -> bool {
+    if !rule.enabled {
+        return false;
+    }
+
+    let proc_pattern = rule
+        .process_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let title_pattern = rule
+        .title_contains
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if proc_pattern.is_none() && title_pattern.is_none() {
+        return false;
+    }
+
+    if let Some(expected_proc) = proc_pattern {
+        let actual_norm = normalize_proc_name(&window.process_name);
+        let expected_norm = normalize_proc_name(expected_proc);
+        if actual_norm != expected_norm {
+            return false;
+        }
+    }
+
+    if let Some(needle) = title_pattern {
+        let title_lower = window.window_title.to_ascii_lowercase();
+        let needle_lower = needle.to_ascii_lowercase();
+        if !title_lower.contains(&needle_lower) {
+            return false;
+        }
+    }
+
+    true
 }
 
-impl PolicyEngineState {
-    pub fn from_config(config: &AppConfig) -> Self {
+fn normalize_proc_name(name: &str) -> String {
+    let lower = name.trim().to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
+/// Pure FSM evaluation for Level 0 / Level 1 / Level 2 transitions.
+pub fn evaluate_desired_state(
+    config: &AppConfig,
+    wifi: &WifiMetrics,
+    focused: Option<&ActiveWindowInfo>,
+    previous_level: SecurityLevel,
+) -> (SecurityLevel, TransitionReason) {
+    if let SecurityMode::ManualOverride(level) = config.security_mode {
+        return (level, TransitionReason::ManualLock);
+    }
+
+    if let Some(win) = focused {
+        if config
+            .sensitive_apps
+            .iter()
+            .any(|rule| matches_sensitive_rule(win, rule))
+        {
+            return (
+                SecurityLevel::Level2PhantomMode,
+                TransitionReason::SensitiveAppFocused {
+                    process_name: win.process_name.clone(),
+                    window_title: win.window_title.clone(),
+                },
+            );
+        }
+    }
+
+    if wifi.connected {
+        let is_trusted = wifi.ssid.as_deref().is_some_and(|ssid| {
+            config
+                .wifi
+                .trusted_ssids
+                .iter()
+                .any(|trusted| trusted.trim().eq_ignore_ascii_case(ssid.trim()))
+        });
+        if is_trusted {
+            return (
+                SecurityLevel::Level0Dormant,
+                TransitionReason::TrustedNetwork {
+                    ssid: wifi.ssid.clone().unwrap_or_default(),
+                },
+            );
+        }
+        return (
+            SecurityLevel::Level1PublicShield,
+            TransitionReason::UntrustedNetwork {
+                ssid: wifi.ssid.clone(),
+            },
+        );
+    }
+
+    let reason = if previous_level == SecurityLevel::Level2PhantomMode {
+        TransitionReason::SensitiveAppUnfocused
+    } else {
+        TransitionReason::StartupDefault
+    };
+    (SecurityLevel::Level0Dormant, reason)
+}
+
+/// Pure RSSI-guided TX power step selector for Windows coarse driver levels.
+pub fn select_tx_power_step(
+    rssi_dbm: i32,
+    packet_loss_percent: f32,
+    rssi_floor_dbm: i32,
+) -> PowerStep {
+    if packet_loss_percent > 2.0 || rssi_dbm < rssi_floor_dbm {
+        PowerStep::Highest
+    } else if rssi_dbm >= -48 {
+        PowerStep::Lowest
+    } else if rssi_dbm >= -56 {
+        PowerStep::MediumLow
+    } else if rssi_dbm >= -64 {
+        PowerStep::Medium
+    } else {
+        PowerStep::MediumHigh
+    }
+}
+
+/// Evaluate active Wi-Fi encryption policy and emit an alert descriptor for weak links.
+pub fn check_encryption_alert(
+    wifi: &WifiMetrics,
+) -> Option<(AlertSeverity, &'static str, String)> {
+    if !wifi.connected {
+        return None;
+    }
+    let ssid_label = wifi.ssid.as_deref().unwrap_or("<hidden SSID>");
+    match wifi.encryption {
+        WifiEncryption::Open => Some((
+            AlertSeverity::Critical,
+            "WIFI_OPEN_NETWORK",
+            format!("Connected to unencrypted network '{ssid_label}'. Traffic is exposed over the air."),
+        )),
+        WifiEncryption::Wep => Some((
+            AlertSeverity::Critical,
+            "WIFI_WEP_DEPRECATED",
+            format!("Network '{ssid_label}' uses broken WEP encryption."),
+        )),
+        WifiEncryption::WpaTkip => Some((
+            AlertSeverity::Warning,
+            "WIFI_WPA_TKIP_WEAK",
+            format!("Network '{ssid_label}' uses legacy WPA-TKIP; prefer WPA2-AES or WPA3."),
+        )),
+        WifiEncryption::Wpa3 | WifiEncryption::Wpa2Aes | WifiEncryption::Unknown => None,
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PolicyRuntimeState {
+    active_level: SecurityLevel,
+    last_reason: TransitionReason,
+    last_alert_key: Option<(Option<String>, &'static str)>,
+    last_overlay_target: Option<OverlayTarget>,
+    em_armed: bool,
+    traffic_armed: bool,
+}
+
+impl PolicyRuntimeState {
+    fn from_config(config: &AppConfig) -> Self {
         let active_level = match config.security_mode {
             SecurityMode::ManualOverride(level) => level,
             SecurityMode::AutoContext => SecurityLevel::Level0Dormant,
         };
         Self {
             active_level,
-            mode: config.security_mode,
             last_reason: TransitionReason::StartupDefault,
+            last_alert_key: None,
+            last_overlay_target: None,
+            em_armed: false,
+            traffic_armed: false,
         }
+    }
+}
+
+/// Shared runtime controller driving the Context-Aware Policy Engine and OS backends.
+pub struct DaemonController {
+    config: RwLock<AppConfig>,
+    runtime: RwLock<PolicyRuntimeState>,
+    reconcile_lock: Mutex<()>,
+    backend: PlatformBackend,
+    capabilities: PlatformCapabilities,
+    store: ConfigStore,
+    events_tx: broadcast::Sender<IpcEvent>,
+    process_sampler: std::sync::Mutex<ProcessSampler>,
+}
+
+impl DaemonController {
+    pub fn new(backend: PlatformBackend, store: ConfigStore) -> Arc<Self> {
+        let config = store.load_or_default();
+        let runtime = PolicyRuntimeState::from_config(&config);
+        let capabilities = backend.capabilities();
+        let (events_tx, _) = broadcast::channel(128);
+        Arc::new(Self {
+            config: RwLock::new(config),
+            runtime: RwLock::new(runtime),
+            reconcile_lock: Mutex::new(()),
+            backend,
+            capabilities,
+            store,
+            events_tx,
+            process_sampler: std::sync::Mutex::new(ProcessSampler::new()),
+        })
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<IpcEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn capabilities(&self) -> &PlatformCapabilities {
+        &self.capabilities
+    }
+
+    pub async fn config(&self) -> AppConfig {
+        self.config.read().await.clone()
+    }
+
+    /// Push initial subsystem policies on daemon startup and compute initial state.
+    pub async fn initialize(&self) {
+        let cfg = self.config().await;
+        self.apply_static_subsystem_configs(&cfg).await;
+        self.reconcile().await;
+    }
+
+    /// Disarm active Level 2 components cleanly during graceful daemon shutdown.
+    pub async fn shutdown(&self) {
+        let _guard = self.reconcile_lock.lock().await;
+        if let Err(err) = self.backend.em_shield.set_active(false).await {
+            warn!(error = %err, "failed to disarm EM shield on shutdown");
+        }
+        if let Err(err) = self.backend.traffic_morpher.stop().await {
+            warn!(error = %err, "failed to stop traffic morpher on shutdown");
+        }
+    }
+
+    async fn apply_static_subsystem_configs(&self, cfg: &AppConfig) {
+        if let Err(err) = self.backend.em_shield.apply_config(cfg.em_shield.clone()).await {
+            warn!(error = %err, "em_shield.apply_config failed");
+        }
+        if let Err(err) = self
+            .backend
+            .rf_controller
+            .set_band_preference(cfg.wifi.band_preference)
+            .await
+        {
+            warn!(error = %err, "rf_controller.set_band_preference failed");
+        }
+        if let Err(err) = self
+            .backend
+            .rf_controller
+            .set_probe_suppression(cfg.wifi.probe_suppression)
+            .await
+        {
+            warn!(error = %err, "rf_controller.set_probe_suppression failed");
+        }
+        if let Err(err) = self
+            .backend
+            .bluetooth_guard
+            .apply_policy(cfg.bluetooth.clone())
+            .await
+        {
+            warn!(error = %err, "bluetooth_guard.apply_policy failed");
+        }
+        if let Err(err) = self
+            .backend
+            .traffic_morpher
+            .apply_config(cfg.traffic_morph.clone())
+            .await
+        {
+            warn!(error = %err, "traffic_morpher.apply_config failed");
+        }
+    }
+
+    /// Re-evaluate security posture from live Wi-Fi metrics and focused window state.
+    pub async fn reconcile(&self) {
+        let _guard = self.reconcile_lock.lock().await;
+        let cfg = self.config.read().await.clone();
+
+        let wifi = match self.backend.rf_controller.poll_metrics().await {
+            Ok(m) => m,
+            Err(err) => {
+                debug!(error = %err, "rf_controller.poll_metrics failed");
+                WifiMetrics::default()
+            }
+        };
+
+        let focused = match self.backend.window_watcher.active_window().await {
+            Ok(w) => w,
+            Err(err) => {
+                debug!(error = %err, "window_watcher.active_window failed");
+                None
+            }
+        };
+
+        let previous_level = self.runtime.read().await.active_level;
+        let (next_level, reason) =
+            evaluate_desired_state(&cfg, &wifi, focused.as_ref(), previous_level);
+
+        // Enforce Level 0 baseline (probe suppression + Bluetooth cloak)
+        if let Err(err) = self
+            .backend
+            .rf_controller
+            .set_probe_suppression(cfg.wifi.probe_suppression)
+            .await
+        {
+            debug!(error = %err, "set_probe_suppression failed during reconcile");
+        }
+
+        // Enforce Level 1 RF footprint controls
+        let level1_or_higher = next_level >= SecurityLevel::Level1PublicShield;
+        let mac_rand = level1_or_higher && cfg.wifi.mac_randomization;
+        if let Err(err) = self
+            .backend
+            .rf_controller
+            .set_mac_randomization(mac_rand)
+            .await
+        {
+            debug!(error = %err, "set_mac_randomization failed");
+        }
+
+        if cfg.wifi.dynamic_tx_power {
+            let target_step = if level1_or_higher {
+                match wifi.rssi_dbm {
+                    Some(rssi) => {
+                        select_tx_power_step(rssi, wifi.packet_loss_percent, cfg.wifi.rssi_floor_dbm)
+                    }
+                    None => PowerStep::Medium,
+                }
+            } else {
+                PowerStep::Highest
+            };
+            if wifi.tx_power.step != target_step {
+                if let Err(err) = self
+                    .backend
+                    .rf_controller
+                    .set_tx_power(TxPowerTarget::Step(target_step))
+                    .await
+                {
+                    debug!(error = %err, "set_tx_power failed");
+                }
+            }
+        }
+
+        // Enforce Level 2 EM Shielding & Traffic Morphing
+        let level2_active = next_level == SecurityLevel::Level2PhantomMode;
+        if level2_active {
+            let target = match (cfg.em_shield.target_mode, focused.as_ref()) {
+                (OverlayTargetMode::ActiveSensitiveWindow, Some(win)) => OverlayTarget::Window {
+                    native_handle: win.native_handle,
+                    rect: win.rect,
+                },
+                _ => OverlayTarget::FullDisplay,
+            };
+            let need_target_update = self.runtime.read().await.last_overlay_target != Some(target);
+            if need_target_update {
+                if let Err(err) = self.backend.em_shield.set_target(target).await {
+                    debug!(error = %err, "em_shield.set_target failed");
+                } else {
+                    self.runtime.write().await.last_overlay_target = Some(target);
+                }
+            }
+        }
+
+        let em_was_armed = self.runtime.read().await.em_armed;
+        if em_was_armed != level2_active {
+            if let Err(err) = self.backend.em_shield.set_active(level2_active).await {
+                warn!(error = %err, level2_active, "em_shield.set_active failed");
+            } else {
+                self.runtime.write().await.em_armed = level2_active;
+            }
+        }
+
+        let should_run_traffic = level2_active && cfg.traffic_morph.enabled;
+        let traffic_was_armed = self.runtime.read().await.traffic_armed;
+        if traffic_was_armed != should_run_traffic {
+            let res = if should_run_traffic {
+                self.backend.traffic_morpher.start().await
+            } else {
+                self.backend.traffic_morpher.stop().await
+            };
+            if let Err(err) = res {
+                warn!(error = %err, should_run_traffic, "traffic_morpher toggle failed");
+            } else {
+                self.runtime.write().await.traffic_armed = should_run_traffic;
+            }
+        }
+
+        // Check encryption alerts (emit only on new alert condition)
+        let next_alert = check_encryption_alert(&wifi);
+        let next_alert_key = next_alert
+            .as_ref()
+            .map(|(_, code, _)| (wifi.ssid.clone(), *code));
+        {
+            let mut rt = self.runtime.write().await;
+            if next_alert_key != rt.last_alert_key {
+                rt.last_alert_key = next_alert_key;
+                if let Some((severity, code, message)) = next_alert {
+                    let _ = self.events_tx.send(IpcEvent::SecurityAlert {
+                        severity,
+                        code: code.to_string(),
+                        message,
+                    });
+                }
+            }
+
+            let level_changed = rt.active_level != next_level;
+            rt.active_level = next_level;
+            rt.last_reason = reason.clone();
+            if level_changed {
+                info!(?previous_level, ?next_level, ?reason, "security level transitioned");
+                let _ = self.events_tx.send(IpcEvent::SecurityStateChanged {
+                    previous: previous_level,
+                    current: next_level,
+                    reason,
+                });
+            }
+        }
+    }
+
+    pub async fn telemetry(&self) -> TelemetrySnapshot {
+        let cfg = self.config.read().await.clone();
+        let (active_level, last_transition_reason) = {
+            let rt = self.runtime.read().await;
+            (rt.active_level, rt.last_reason.clone())
+        };
+
+        let wifi = self
+            .backend
+            .rf_controller
+            .poll_metrics()
+            .await
+            .unwrap_or_default();
+        let em_shield = self
+            .backend
+            .em_shield
+            .status()
+            .await
+            .unwrap_or_default();
+        let traffic_morph = self
+            .backend
+            .traffic_morpher
+            .status()
+            .await
+            .unwrap_or_default();
+        let bluetooth = self
+            .backend
+            .bluetooth_guard
+            .status()
+            .await
+            .unwrap_or_default();
+        let focused_window = self
+            .backend
+            .window_watcher
+            .active_window()
+            .await
+            .unwrap_or(None);
+
+        let (daemon_cpu_percent, daemon_ram_mb) = self
+            .process_sampler
+            .lock()
+            .map(|mut s| s.sample())
+            .unwrap_or((0.0, 0.0));
+
+        TelemetrySnapshot {
+            timestamp_unix_ms: now_unix_ms(),
+            active_level,
+            security_mode: cfg.security_mode,
+            last_transition_reason,
+            wifi,
+            em_shield,
+            traffic_morph,
+            bluetooth,
+            focused_window,
+            daemon_cpu_percent,
+            daemon_ram_mb,
+        }
+    }
+
+    pub async fn snapshot(&self) -> DaemonStateSnapshot {
+        DaemonStateSnapshot {
+            config: self.config().await,
+            telemetry: self.telemetry().await,
+            capabilities: self.capabilities.clone(),
+        }
+    }
+
+    fn persist_and_broadcast(&self, cfg: &AppConfig) {
+        if let Err(err) = self.store.save(cfg) {
+            warn!(error = %err, "failed to persist updated config");
+        }
+        let _ = self.events_tx.send(IpcEvent::ConfigUpdated(cfg.clone()));
+    }
+
+    pub async fn set_security_mode(&self, mode: SecurityMode) -> Result<(), PlatformError> {
+        let updated = {
+            let mut cfg = self.config.write().await;
+            cfg.security_mode = mode;
+            cfg.clone()
+        };
+        self.persist_and_broadcast(&updated);
+        self.reconcile().await;
+        Ok(())
+    }
+
+    pub async fn update_wifi_config(&self, mut wifi: WifiConfig) -> Result<(), PlatformError> {
+        wifi.rssi_floor_dbm = wifi.rssi_floor_dbm.clamp(-95, -35);
+        self.backend
+            .rf_controller
+            .set_band_preference(wifi.band_preference)
+            .await?;
+        self.backend
+            .rf_controller
+            .set_probe_suppression(wifi.probe_suppression)
+            .await?;
+
+        let updated = {
+            let mut cfg = self.config.write().await;
+            cfg.wifi = wifi;
+            cfg.clone()
+        };
+        self.persist_and_broadcast(&updated);
+        self.reconcile().await;
+        Ok(())
+    }
+
+    pub async fn update_em_config(&self, mut em: EmShieldConfig) -> Result<(), PlatformError> {
+        em.lsb_dithering_bits = em.lsb_dithering_bits.clamp(1, 2);
+        em.lsb_intensity = em.lsb_intensity.clamp(0.0, 1.0);
+        em.edge_softening_strength = em.edge_softening_strength.clamp(0.0, 1.0);
+        em.bus_masking_intensity = em.bus_masking_intensity.clamp(0.0, 1.0);
+
+        self.backend.em_shield.apply_config(em.clone()).await?;
+
+        let updated = {
+            let mut cfg = self.config.write().await;
+            cfg.em_shield = em;
+            cfg.clone()
+        };
+        self.persist_and_broadcast(&updated);
+        self.reconcile().await;
+        Ok(())
+    }
+
+    pub async fn update_traffic_config(
+        &self,
+        mut traffic: TrafficMorphConfig,
+    ) -> Result<(), PlatformError> {
+        traffic.bandwidth_cap_kbps = traffic.bandwidth_cap_kbps.clamp(16, 10_240);
+        self.backend
+            .traffic_morpher
+            .apply_config(traffic.clone())
+            .await?;
+
+        let updated = {
+            let mut cfg = self.config.write().await;
+            // Preserve daemon-stored vps_peer if UI toggles fields without re-importing
+            if traffic.vps_peer.is_none() {
+                traffic.vps_peer = cfg.traffic_morph.vps_peer.clone();
+            }
+            cfg.traffic_morph = traffic;
+            cfg.clone()
+        };
+        self.persist_and_broadcast(&updated);
+        self.reconcile().await;
+        Ok(())
+    }
+
+    pub async fn import_vps_wireguard_config(
+        &self,
+        conf_text: &str,
+    ) -> Result<(), PlatformError> {
+        let peer = self
+            .store
+            .import_wireguard_conf(conf_text)
+            .map_err(PlatformError::InvalidConfig)?;
+
+        let updated = {
+            let mut cfg = self.config.write().await;
+            cfg.traffic_morph.vps_peer = Some(peer);
+            cfg.clone()
+        };
+        self.backend
+            .traffic_morpher
+            .apply_config(updated.traffic_morph.clone())
+            .await?;
+        self.persist_and_broadcast(&updated);
+        self.reconcile().await;
+        Ok(())
+    }
+
+    pub async fn update_bluetooth_config(
+        &self,
+        bt: BluetoothConfig,
+    ) -> Result<(), PlatformError> {
+        self.backend.bluetooth_guard.apply_policy(bt.clone()).await?;
+        let updated = {
+            let mut cfg = self.config.write().await;
+            cfg.bluetooth = bt;
+            cfg.clone()
+        };
+        self.persist_and_broadcast(&updated);
+        Ok(())
+    }
+
+    pub async fn trigger_bluetooth_pairing(
+        &self,
+        duration_secs: u64,
+    ) -> Result<(), PlatformError> {
+        let clamped = duration_secs.clamp(10, 300);
+        self.backend
+            .bluetooth_guard
+            .allow_temporary_pairing(clamped)
+            .await
+    }
+
+    pub async fn update_watchlist(
+        &self,
+        rules: Vec<SensitiveAppRule>,
+    ) -> Result<(), PlatformError> {
+        let updated = {
+            let mut cfg = self.config.write().await;
+            cfg.sensitive_apps = rules;
+            cfg.clone()
+        };
+        self.persist_and_broadcast(&updated);
+        self.reconcile().await;
+        Ok(())
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+struct ProcessSampler {
+    last_wall: Instant,
+    last_cpu_100ns: Option<u64>,
+}
+
+impl ProcessSampler {
+    fn new() -> Self {
+        Self {
+            last_wall: Instant::now(),
+            last_cpu_100ns: read_process_cpu_100ns(),
+        }
+    }
+
+    fn sample(&mut self) -> (f32, f32) {
+        let ram_mb = read_process_ram_mb();
+        let now = Instant::now();
+        let elapsed_secs = now.duration_since(self.last_wall).as_secs_f64();
+        let cpu_pct = match (self.last_cpu_100ns, read_process_cpu_100ns()) {
+            (Some(prev), Some(curr)) if elapsed_secs > 0.05 => {
+                let delta_secs = (curr.saturating_sub(prev)) as f64 / 10_000_000.0;
+                let cpus = std::thread::available_parallelism()
+                    .map(|n| n.get() as f64)
+                    .unwrap_or(1.0);
+                self.last_wall = now;
+                self.last_cpu_100ns = Some(curr);
+                ((delta_secs / (elapsed_secs * cpus)) * 100.0).clamp(0.0, 100.0) as f32
+            }
+            (_, curr) => {
+                self.last_wall = now;
+                self.last_cpu_100ns = curr;
+                0.0
+            }
+        };
+        (cpu_pct, ram_mb)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_process_ram_mb() -> f32 {
+    use std::mem::size_of;
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: GetCurrentProcess() returns pseudo-handle; PMC struct is zeroed with valid cb size.
+    unsafe {
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+            (pmc.WorkingSetSize as f64 / (1024.0 * 1024.0)) as f32
+        } else {
+            0.0
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_process_ram_mb() -> f32 {
+    0.0
+}
+
+#[cfg(target_os = "windows")]
+fn read_process_cpu_100ns() -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    fn ft_to_u64(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64)
+    }
+
+    // SAFETY: GetCurrentProcess() returns pseudo-handle and all FILETIME pointers are valid.
+    unsafe {
+        let mut created: FILETIME = std::mem::zeroed();
+        let mut exited: FILETIME = std::mem::zeroed();
+        let mut kernel: FILETIME = std::mem::zeroed();
+        let mut user: FILETIME = std::mem::zeroed();
+        if GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exited,
+            &mut kernel,
+            &mut user,
+        ) != 0
+        {
+            Some(ft_to_u64(kernel).saturating_add(ft_to_u64(user)))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_process_cpu_100ns() -> Option<u64> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use noisy_crap_core::{PlatformResult, RfController, WindowWatcher};
+    use noisy_crap_ipc::{WindowRect, WifiBand};
+    use noisy_crap_win::{
+        WinBluetoothGuard, WinEmShield, WinRfController, WinTrafficMorpher,
+    };
+    use tokio::sync::watch;
+
+    struct MockWindowWatcher {
+        tx: watch::Sender<Option<ActiveWindowInfo>>,
+    }
+
+    impl MockWindowWatcher {
+        fn new(initial: Option<ActiveWindowInfo>) -> Self {
+            let (tx, _) = watch::channel(initial);
+            Self { tx }
+        }
+        fn set(&self, win: Option<ActiveWindowInfo>) {
+            self.tx.send_replace(win);
+        }
+    }
+
+    #[async_trait]
+    impl WindowWatcher for MockWindowWatcher {
+        async fn active_window(&self) -> PlatformResult<Option<ActiveWindowInfo>> {
+            Ok(self.tx.borrow().clone())
+        }
+        async fn subscribe(&self) -> PlatformResult<watch::Receiver<Option<ActiveWindowInfo>>> {
+            Ok(self.tx.subscribe())
+        }
+    }
+
+    struct MockRfController {
+        metrics: std::sync::Mutex<WifiMetrics>,
+        inner: WinRfController,
+    }
+
+    impl MockRfController {
+        fn new(metrics: WifiMetrics) -> Self {
+            Self {
+                metrics: std::sync::Mutex::new(metrics),
+                inner: WinRfController::default(),
+            }
+        }
+        fn set_metrics(&self, m: WifiMetrics) {
+            *self.metrics.lock().unwrap() = m;
+        }
+    }
+
+    #[async_trait]
+    impl RfController for MockRfController {
+        async fn poll_metrics(&self) -> PlatformResult<WifiMetrics> {
+            let inner = self.inner.poll_metrics().await?;
+            let mut m = self.metrics.lock().unwrap().clone();
+            m.tx_power = inner.tx_power;
+            m.probe_suppression_active = inner.probe_suppression_active;
+            m.mac_randomization_active = inner.mac_randomization_active;
+            Ok(m)
+        }
+        async fn set_band_preference(
+            &self,
+            pref: noisy_crap_ipc::WifiBandPreference,
+        ) -> PlatformResult<()> {
+            self.inner.set_band_preference(pref).await
+        }
+        async fn set_tx_power(
+            &self,
+            target: TxPowerTarget,
+        ) -> PlatformResult<noisy_crap_ipc::TxPowerState> {
+            self.inner.set_tx_power(target).await
+        }
+        async fn set_probe_suppression(&self, enabled: bool) -> PlatformResult<()> {
+            self.inner.set_probe_suppression(enabled).await
+        }
+        async fn set_mac_randomization(&self, enabled: bool) -> PlatformResult<()> {
+            self.inner.set_mac_randomization(enabled).await
+        }
+        fn capabilities(&self) -> noisy_crap_ipc::RfCapabilities {
+            self.inner.capabilities()
+        }
+    }
+
+    fn sample_window(proc_name: &str, title: &str) -> ActiveWindowInfo {
+        ActiveWindowInfo {
+            pid: 1001,
+            process_name: proc_name.to_string(),
+            executable_path: None,
+            window_title: title.to_string(),
+            native_handle: 0x1234,
+            rect: WindowRect {
+                x: 10,
+                y: 20,
+                width: 800,
+                height: 600,
+            },
+        }
+    }
+
+    #[test]
+    fn sensitive_rule_matching_handles_case_exe_and_title() {
+        let win = sample_window("KeePassXC.exe", "Personal Vault - KeePassXC");
+        let by_proc_no_ext = SensitiveAppRule {
+            id: "1".into(),
+            process_name: Some("keepassxc".into()),
+            title_contains: None,
+            enabled: true,
+        };
+        assert!(matches_sensitive_rule(&win, &by_proc_no_ext));
+
+        let by_both = SensitiveAppRule {
+            id: "2".into(),
+            process_name: Some("keepassxc.exe".into()),
+            title_contains: Some("vault".into()),
+            enabled: true,
+        };
+        assert!(matches_sensitive_rule(&win, &by_both));
+
+        let disabled = SensitiveAppRule {
+            enabled: false,
+            ..by_both.clone()
+        };
+        assert!(!matches_sensitive_rule(&win, &disabled));
+
+        let empty_rule = SensitiveAppRule {
+            id: "3".into(),
+            process_name: None,
+            title_contains: Some("   ".into()),
+            enabled: true,
+        };
+        assert!(!matches_sensitive_rule(&win, &empty_rule));
+    }
+
+    #[test]
+    fn fsm_evaluates_trusted_untrusted_sensitive_and_manual_override() {
+        let mut cfg = AppConfig::default();
+        cfg.wifi.trusted_ssids.push("HomeNet".to_string());
+
+        let mut wifi = WifiMetrics {
+            connected: true,
+            ssid: Some("HomeNet".to_string()),
+            rssi_dbm: Some(-45),
+            active_band: WifiBand::Band5Ghz,
+            encryption: WifiEncryption::Wpa3,
+            ..WifiMetrics::default()
+        };
+
+        // Trusted network -> Level 0
+        let (lvl, reason) =
+            evaluate_desired_state(&cfg, &wifi, None, SecurityLevel::Level0Dormant);
+        assert_eq!(lvl, SecurityLevel::Level0Dormant);
+        assert!(matches!(reason, TransitionReason::TrustedNetwork { .. }));
+
+        // Untrusted network -> Level 1
+        wifi.ssid = Some("AirportFreeWiFi".to_string());
+        let (lvl, reason) =
+            evaluate_desired_state(&cfg, &wifi, None, SecurityLevel::Level0Dormant);
+        assert_eq!(lvl, SecurityLevel::Level1PublicShield);
+        assert!(matches!(reason, TransitionReason::UntrustedNetwork { .. }));
+
+        // Sensitive app focused -> Level 2 even on trusted Wi-Fi
+        wifi.ssid = Some("HomeNet".to_string());
+        let keepass = sample_window("keepassxc.exe", "Secrets");
+        let (lvl, reason) =
+            evaluate_desired_state(&cfg, &wifi, Some(&keepass), SecurityLevel::Level0Dormant);
+        assert_eq!(lvl, SecurityLevel::Level2PhantomMode);
+        assert!(matches!(
+            reason,
+            TransitionReason::SensitiveAppFocused { .. }
+        ));
+
+        // Manual override supersedes context
+        cfg.security_mode = SecurityMode::ManualOverride(SecurityLevel::Level0Dormant);
+        let (lvl, reason) =
+            evaluate_desired_state(&cfg, &wifi, Some(&keepass), SecurityLevel::Level2PhantomMode);
+        assert_eq!(lvl, SecurityLevel::Level0Dormant);
+        assert_eq!(reason, TransitionReason::ManualLock);
+    }
+
+    #[test]
+    fn rssi_tx_power_stepping_and_encryption_alerts() {
+        assert_eq!(select_tx_power_step(-44, 0.0, -72), PowerStep::Lowest);
+        assert_eq!(select_tx_power_step(-54, 0.0, -72), PowerStep::MediumLow);
+        assert_eq!(select_tx_power_step(-62, 0.0, -72), PowerStep::Medium);
+        assert_eq!(select_tx_power_step(-70, 0.0, -72), PowerStep::MediumHigh);
+        assert_eq!(select_tx_power_step(-76, 0.0, -72), PowerStep::Highest);
+        assert_eq!(select_tx_power_step(-40, 3.5, -72), PowerStep::Highest);
+
+        let open_wifi = WifiMetrics {
+            connected: true,
+            ssid: Some("Cafe".into()),
+            encryption: WifiEncryption::Open,
+            ..WifiMetrics::default()
+        };
+        assert_eq!(
+            check_encryption_alert(&open_wifi).map(|a| a.0),
+            Some(AlertSeverity::Critical)
+        );
+    }
+
+    #[tokio::test]
+    async fn controller_reconciles_subsystems_across_levels() {
+        let dir = std::env::temp_dir().join(format!("noisy-crap-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = ConfigStore::new(dir.join("config.json"));
+
+        let rf = Arc::new(MockRfController::new(WifiMetrics {
+            connected: true,
+            ssid: Some("PublicCafe".into()),
+            rssi_dbm: Some(-46),
+            encryption: WifiEncryption::Wpa2Aes,
+            ..WifiMetrics::default()
+        }));
+        let ww = Arc::new(MockWindowWatcher::new(None));
+        let em = Arc::new(WinEmShield::default());
+        let tm = Arc::new(WinTrafficMorpher::default());
+        let bt = Arc::new(WinBluetoothGuard::default());
+
+        let backend = PlatformBackend {
+            os_name: "windows".to_string(),
+            em_shield: em.clone(),
+            rf_controller: rf.clone(),
+            traffic_morpher: tm.clone(),
+            bluetooth_guard: bt.clone(),
+            window_watcher: ww.clone(),
+        };
+
+        let controller = DaemonController::new(backend, store);
+        controller.initialize().await;
+
+        // Public Wi-Fi -> Level 1, TX power stepped down to Lowest at -46 dBm, EM off
+        let snap1 = controller.snapshot().await;
+        assert_eq!(snap1.telemetry.active_level, SecurityLevel::Level1PublicShield);
+        assert_eq!(snap1.telemetry.wifi.tx_power.step, PowerStep::Lowest);
+        assert!(!snap1.telemetry.em_shield.overlay_active);
+
+        // Enable traffic morphing & focus KeePassXC -> Level 2 arms EM + Traffic
+        let mut traffic = snap1.config.traffic_morph.clone();
+        traffic.enabled = true;
+        controller.update_traffic_config(traffic).await.unwrap();
+        ww.set(Some(sample_window("keepassxc.exe", "Vault")));
+        controller.reconcile().await;
+
+        let snap2 = controller.snapshot().await;
+        assert_eq!(snap2.telemetry.active_level, SecurityLevel::Level2PhantomMode);
+        assert!(snap2.telemetry.em_shield.overlay_active);
+        assert!(snap2.telemetry.traffic_morph.active);
+
+        // Unfocus -> drops back to Level 1, disarms EM + Traffic
+        ww.set(None);
+        rf.set_metrics(WifiMetrics {
+            connected: true,
+            ssid: Some("PublicCafe".into()),
+            rssi_dbm: Some(-46),
+            encryption: WifiEncryption::Wpa2Aes,
+            ..WifiMetrics::default()
+        });
+        controller.reconcile().await;
+        let snap3 = controller.snapshot().await;
+        assert_eq!(snap3.telemetry.active_level, SecurityLevel::Level1PublicShield);
+        assert!(!snap3.telemetry.em_shield.overlay_active);
+        assert!(!snap3.telemetry.traffic_morph.active);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

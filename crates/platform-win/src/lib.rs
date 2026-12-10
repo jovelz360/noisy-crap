@@ -93,6 +93,9 @@ mod tests {
         backend.traffic_morpher.stop().await.unwrap();
         assert!(!backend.traffic_morpher.status().await.unwrap().active);
 
-        assert!(backend.window_watcher.active_window().await.unwrap().is_none());
+        let active = backend.window_watcher.active_window().await;
+        assert!(active.is_ok());
+        let rx = backend.window_watcher.subscribe().await;
+        assert!(rx.is_ok());
     }
 }

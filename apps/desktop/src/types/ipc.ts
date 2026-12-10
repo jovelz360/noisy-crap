@@ -197,6 +197,72 @@ export interface TelemetrySnapshot {
   daemon_ram_mb: number;
 }
 
+export type TxPowerGranularity = "coarse_steps" | "exact_dbm" | "unsupported";
+
+export interface EmCapabilities {
+  overlay_supported: boolean;
+  window_targeted_overlay: boolean;
+  bus_masking_supported: boolean;
+  backend_name: string;
+}
+
+export interface RfCapabilities {
+  tx_power_granularity: TxPowerGranularity;
+  min_dbm: number | null;
+  max_dbm: number | null;
+  band_locking_supported: boolean;
+  probe_suppression_supported: boolean;
+  mac_randomization_supported: boolean;
+  backend_name: string;
+}
+
+export interface TrafficCapabilities {
+  vps_wireguard_supported: boolean;
+  serverless_tls_padding_supported: boolean;
+  serverless_decoy_supported: boolean;
+  backend_name: string;
+}
+
+export interface BluetoothCapabilities {
+  cloak_supported: boolean;
+  radio_sleep_supported: boolean;
+  le_secure_connections_enforcement: boolean;
+  backend_name: string;
+}
+
+export interface PlatformCapabilities {
+  os_name: string;
+  em: EmCapabilities;
+  rf: RfCapabilities;
+  traffic: TrafficCapabilities;
+  bluetooth: BluetoothCapabilities;
+}
+
+export interface DaemonStateSnapshot {
+  config: AppConfig;
+  telemetry: TelemetrySnapshot;
+  capabilities: PlatformCapabilities;
+}
+
+export type AlertSeverity = "info" | "warning" | "critical";
+
+export interface SecurityAlertPayload {
+  severity: AlertSeverity;
+  code: string;
+  message: string;
+}
+
+export interface StateChangedPayload {
+  previous: SecurityLevel;
+  current: SecurityLevel;
+  reason: TransitionReason;
+}
+
+export interface ConnectionStatusPayload {
+  connected: boolean;
+  message: string | null;
+}
+
 export interface IpcMetadata {
   protocol_version: number;
   endpoint: string;

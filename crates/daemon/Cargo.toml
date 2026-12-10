@@ -15,6 +15,10 @@ serde_json.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 noisy-crap-win.workspace = true
+windows-sys.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 noisy-crap-linux.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true

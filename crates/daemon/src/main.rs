@@ -2,13 +2,18 @@ mod config_store;
 mod ipc_server;
 mod policy;
 
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
 use noisy_crap_core::PlatformBackend;
 use noisy_crap_ipc::PROTOCOL_VERSION;
-use tracing::info;
+use tokio::sync::watch;
+use tracing::{error, info, warn};
 
 use crate::config_store::ConfigStore;
-use crate::ipc_server::default_ipc_endpoint;
-use crate::policy::PolicyEngineState;
+use crate::ipc_server::{default_ipc_endpoint, run_ipc_server};
+use crate::policy::DaemonController;
 
 fn build_platform_backend() -> PlatformBackend {
     #[cfg(target_os = "windows")]
@@ -19,6 +24,12 @@ fn build_platform_backend() -> PlatformBackend {
     {
         noisy_crap_linux::build_linux_backend()
     }
+}
+
+fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1].clone())
 }
 
 #[tokio::main]
@@ -40,35 +51,96 @@ async fn main() {
         return;
     }
 
+    let endpoint = parse_flag_value(&args, "--pipe")
+        .unwrap_or_else(|| default_ipc_endpoint().to_string());
+    let config_path = parse_flag_value(&args, "--config")
+        .map(PathBuf::from)
+        .unwrap_or_else(ConfigStore::default_path);
+
     let backend = build_platform_backend();
-    let capabilities = backend.capabilities();
-    let store = ConfigStore {
-        path: ConfigStore::default_path(),
-    };
-    let config = store.load_or_default();
-    let policy = PolicyEngineState::from_config(&config);
+    let store = ConfigStore::new(config_path.clone());
 
     if args.iter().any(|a| a == "--check-config") {
+        let controller = DaemonController::new(backend, store);
+        let snap = controller.snapshot().await;
         println!(
             "daemon_version={}\nprotocol_version={}\nipc_endpoint={}\nconfig_path={}\nactive_level={:?}",
             env!("CARGO_PKG_VERSION"),
             PROTOCOL_VERSION,
-            default_ipc_endpoint(),
-            store.path.display(),
-            policy.active_level,
+            endpoint,
+            config_path.display(),
+            snap.telemetry.active_level,
         );
         println!(
             "capabilities={}",
-            serde_json::to_string_pretty(&capabilities).expect("serialize capabilities")
+            serde_json::to_string_pretty(&snap.capabilities).expect("serialize capabilities")
         );
         return;
     }
 
+    let window_watcher = Arc::clone(&backend.window_watcher);
+    let controller = DaemonController::new(backend, store);
+    controller.initialize().await;
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Event-driven active window focus listener + 2s periodic RSSI/link reconcile ticker
+    let ctrl_monitor = Arc::clone(&controller);
+    let mut sd_monitor = shutdown_rx.clone();
+    let monitor_task = tokio::spawn(async move {
+        let mut win_rx = window_watcher.subscribe().await.ok();
+        let mut interval = tokio::time::interval(Duration::from_secs(2));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = sd_monitor.changed() => {
+                    if *sd_monitor.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    ctrl_monitor.reconcile().await;
+                }
+                changed = async {
+                    match win_rx.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if changed.is_ok() {
+                        ctrl_monitor.reconcile().await;
+                    } else {
+                        win_rx = None;
+                    }
+                }
+            }
+        }
+    });
+
+    let ctrl_ipc = Arc::clone(&controller);
+    let sd_ipc = shutdown_rx.clone();
+    let endpoint_ipc = endpoint.clone();
+    let ipc_task = tokio::spawn(async move {
+        if let Err(err) = run_ipc_server(endpoint_ipc, ctrl_ipc, sd_ipc).await {
+            error!(error = %err, "IPC server terminated with error");
+        }
+    });
+
     info!(
         version = env!("CARGO_PKG_VERSION"),
         protocol_version = PROTOCOL_VERSION,
-        endpoint = default_ipc_endpoint(),
-        os = %capabilities.os_name,
-        "noisy-crap-daemon Stage 1.1 skeleton initialized (run with --check-config for diagnostics)"
+        %endpoint,
+        config_path = %config_path.display(),
+        "noisy-crap-daemon running (Ctrl+C to stop)"
     );
+
+    if let Err(err) = tokio::signal::ctrl_c().await {
+        warn!(error = %err, "failed to listen for Ctrl+C");
+    }
+    info!("shutdown signal received");
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(3), ipc_task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(3), monitor_task).await;
+    controller.shutdown().await;
 }
