@@ -1,0 +1,244 @@
+<mxfile host="app.diagrams.net" agent="Noisy-Crap-Docs" version="24.7.17">
+  <diagram id="page-arch" name="System Architecture &amp; IPC">
+    <mxGraphModel dx="1420" dy="820" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="900" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="a-title" value="&lt;b&gt;Zero-Silhouette (Noisy Crap) — Release 1 Windows System Architecture &amp;amp; IPC&lt;/b&gt;" style="text;html=1;align=center;verticalAlign=middle;resizable=0;points=[];autosize=1;strokeColor=none;fillColor=none;fontSize=16;fontColor=#111827;" vertex="1" parent="1">
+          <mxGeometry x="340" y="20" width="720" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="a-ui-group" value="Desktop Control Panel (apps/desktop)" style="rounded=1;whiteSpace=wrap;html=1;container=1;collapsible=0;verticalAlign=top;fillColor=#eff6ff;strokeColor=#2563eb;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="90" width="300" height="290" as="geometry" />
+        </mxCell>
+        <mxCell id="a-react" value="React 18 + TS + Tailwind CSS&lt;br&gt;7 Security Panels + Live Telemetry&lt;br&gt;(TelemetryHeader, SecurityState, Wi-Fi,&lt;br&gt;EM Shield, Traffic, Bluetooth, Watchlist)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#1d4ed8;fontSize=11;" vertex="1" parent="a-ui-group">
+          <mxGeometry x="20" y="45" width="260" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="a-tauri" value="Tauri v2 Host + System Tray&lt;br&gt;ipc_client.rs (IpcClient)&lt;br&gt;Commands &amp;amp; Event Stream" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#bfdbfe;strokeColor=#1d4ed8;fontSize=11;" vertex="1" parent="a-ui-group">
+          <mxGeometry x="20" y="175" width="260" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="a-e1" value="Tauri Invoke / Events" style="edgeStyle=orthogonalEdgeStyle;rounded=0;orthogonalLoop=1;jettySize=auto;html=1;endArrow=classic;startArrow=classic;" edge="1" parent="a-ui-group" source="a-react" target="a-tauri">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="a-pipe" value="Windows Named Pipe IPC&lt;br&gt;\\.\pipe\noisy-crap-daemon&lt;br&gt;4B LE Length + JSON Envelope (v1)" style="shape=process;whiteSpace=wrap;html=1;backgroundOutline=1;fillColor=#fef3c7;strokeColor=#d97706;fontStyle=1;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="390" y="210" width="210" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="a-e2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;startArrow=classic;" edge="1" parent="1" source="a-tauri" target="a-pipe">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="a-daemon-group" value="Privileged Rust Daemon (crates/daemon)" style="rounded=1;whiteSpace=wrap;html=1;container=1;collapsible=0;verticalAlign=top;fillColor=#ecfdf5;strokeColor=#059669;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="650" y="90" width="330" height="330" as="geometry" />
+        </mxCell>
+        <mxCell id="a-ipc-srv" value="Named Pipe IPC Server (ipc_server.rs)&lt;br&gt;Requests + Broadcast Events" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d1fae5;strokeColor=#047857;fontSize=11;" vertex="1" parent="a-daemon-group">
+          <mxGeometry x="25" y="45" width="280" height="65" as="geometry" />
+        </mxCell>
+        <mxCell id="a-fsm" value="DaemonController FSM (policy.rs)&lt;br&gt;Auto-Context / Manual Lock (L0/L1/L2)&lt;br&gt;250ms Window Watch + 1500ms Poll&lt;br&gt;CPU/RAM Win32 Telemetry Sampler" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#a7f3d0;strokeColor=#047857;fontStyle=1;fontSize=11;" vertex="1" parent="a-daemon-group">
+          <mxGeometry x="25" y="135" width="280" height="85" as="geometry" />
+        </mxCell>
+        <mxCell id="a-store" value="Offline ConfigStore + Key Vault&lt;br&gt;C:\ProgramData\NoisyCrap\config.json&lt;br&gt;Daemon-Only *.wg.key Storage" style="shape=cylinder3;whiteSpace=wrap;html=1;boundedLbl=1;backgroundOutline=1;size=10;fillColor=#d1fae5;strokeColor=#047857;fontSize=11;" vertex="1" parent="a-daemon-group">
+          <mxGeometry x="40" y="240" width="250" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="a-e3" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;startArrow=classic;" edge="1" parent="a-daemon-group" source="a-ipc-srv" target="a-fsm">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="a-e4" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;startArrow=classic;" edge="1" parent="a-daemon-group" source="a-fsm" target="a-store">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="a-e5" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;startArrow=classic;" edge="1" parent="1" source="a-pipe" target="a-ipc-srv">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="a-traits" value="Shared Trait Abstraction (crates/core)&lt;br&gt;PlatformBackend: EmShield | RfController | TrafficMorpher | BluetoothGuard | WindowWatcher" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f3e8ff;strokeColor=#7c3aed;fontStyle=1;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="220" y="470" width="960" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="a-e6" value="Async Trait Dispatch" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="1" source="a-fsm" target="a-traits">
+          <mxGeometry relative="1" as="geometry" />
+        </mxCell>
+        <mxCell id="a-win-group" value="Windows Release 1 Backend (crates/platform-win)" style="rounded=1;whiteSpace=wrap;html=1;container=1;collapsible=0;verticalAlign=top;fillColor=#fff7ed;strokeColor=#ea580c;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="40" y="575" width="1320" height="190" as="geometry" />
+        </mxCell>
+        <mxCell id="a-wem" value="WinEmShield&lt;br&gt;Direct3D 11 HLSL Overlay&lt;br&gt;(soft_tempest.hlsl)&lt;br&gt;+ ChaCha20 Bus Masking" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="a-win-group">
+          <mxGeometry x="20" y="45" width="235" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="a-wrf" value="WinRfController&lt;br&gt;wlanapi.dll RSSI &amp;amp; Scan&lt;br&gt;NDIS PowerStep &amp;amp; Band Lock&lt;br&gt;MAC Randomization" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="a-win-group">
+          <mxGeometry x="280" y="45" width="235" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="a-wtm" value="WinTrafficMorpher&lt;br&gt;Mode A: wintun + boringtun&lt;br&gt;Mode B: WinDivert TLS Pad&lt;br&gt;+ Async UDP Decoy Engine" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="a-win-group">
+          <mxGeometry x="540" y="45" width="235" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="a-wbt" value="WinBluetoothGuard&lt;br&gt;Win32 BT Cloak / Pairing&lt;br&gt;WinRT Radio Idle Sleep&lt;br&gt;BTHPORT KNOB Registry" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="a-win-group">
+          <mxGeometry x="800" y="45" width="235" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="a-www" value="WinWindowWatcher&lt;br&gt;GetForegroundWindow +&lt;br&gt;GetWindowRect (250ms)&lt;br&gt;Sensitive App Trigger" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="a-win-group">
+          <mxGeometry x="1060" y="45" width="235" height="115" as="geometry" />
+        </mxCell>
+        <mxCell id="a-e7" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="1" source="a-traits" target="a-wem"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="a-e8" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="1" source="a-traits" target="a-wrf"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="a-e9" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="1" source="a-traits" target="a-wtm"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="a-e10" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="1" source="a-traits" target="a-wbt"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="a-e11" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="1" source="a-traits" target="a-www"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="a-vps" value="Optional Remote VPS Peer (crates/vps-chaff-stripper)&lt;br&gt;boringtun UDP Endpoint + 0x5A Chaff Stripper" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#f1f5f9;strokeColor=#475569;fontStyle=1;fontSize=11;" vertex="1" parent="1">
+          <mxGeometry x="520" y="805" width="360" height="60" as="geometry" />
+        </mxCell>
+        <mxCell id="a-e12" value="Mode A WireGuard Tunnel" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;endArrow=classic;startArrow=classic;" edge="1" parent="1" source="a-wtm" target="a-vps"><mxGeometry relative="1" as="geometry" /></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page-fsm" name="3-Level Context FSM">
+    <mxGraphModel dx="1420" dy="820" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="820" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="f-title" value="&lt;b&gt;Context-Aware 3-Level Security State Machine (DaemonController FSM)&lt;/b&gt;" style="text;html=1;align=center;verticalAlign=middle;resizable=0;points=[];autosize=1;strokeColor=none;fillColor=none;fontSize=16;fontColor=#111827;" vertex="1" parent="1">
+          <mxGeometry x="380" y="20" width="640" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="f-l0" value="&lt;b&gt;Level 0: Dormant&lt;/b&gt;&lt;br&gt;Trigger: Startup / Trusted SSID / Disconnected&lt;br&gt;&lt;br&gt;• Probe suppression enabled&lt;br&gt;• Bluetooth non-discoverable auto-cloak + idle sleep&lt;br&gt;• Wi-Fi encryption audit (Open / WEP / TKIP alerts)&lt;br&gt;• EM &amp;amp; Traffic engines disarmed (0% worker CPU)&lt;br&gt;&lt;br&gt;&lt;b&gt;Measured R1 Overhead: 0.000% CPU | 14.95 MB RAM&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ecfdf5;strokeColor=#059669;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="80" y="140" width="350" height="220" as="geometry" />
+        </mxCell>
+        <mxCell id="f-l1" value="&lt;b&gt;Level 1: Public Shield&lt;/b&gt;&lt;br&gt;Trigger: Untrusted / Public Wi-Fi Connected&lt;br&gt;&lt;br&gt;• All Level 0 baselines active&lt;br&gt;• Dynamic RSSI-guided TX Power stepping:&lt;br&gt;  -48 dBm -&amp;gt; Lowest (15%) .. &amp;lt; floor / loss -&amp;gt; Highest&lt;br&gt;• Band locking (2.4 / 5 GHz / Dual) + MAC randomization&lt;br&gt;&lt;br&gt;&lt;b&gt;Measured R1 Overhead: 0.000% CPU | 15.07 MB RAM&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#eff6ff;strokeColor=#2563eb;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="520" y="140" width="360" height="220" as="geometry" />
+        </mxCell>
+        <mxCell id="f-l2" value="&lt;b&gt;Level 2: Phantom Mode&lt;/b&gt;&lt;br&gt;Trigger: Watchlisted Sensitive App Focused / Hotkey&lt;br&gt;&lt;br&gt;• All Level 1 defenses active&lt;br&gt;• Direct3D 11 Soft TEMPEST Overlay (LSB + Edge Soften)&lt;br&gt;• Optional Reverse-AirHopper DRAM/L3 Cache Bursts&lt;br&gt;• Optional Traffic Morphing (Mode A or Mode B)&lt;br&gt;&lt;br&gt;&lt;b&gt;Measured R1 Overhead: 0.461% CPU | 78.39 MB RAM&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef2f2;strokeColor=#dc2626;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="960" y="140" width="360" height="220" as="geometry" />
+        </mxCell>
+        <mxCell id="f-t01" value="Untrusted SSID Connected" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="1" source="f-l0" target="f-l1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="f-t10" value="Trusted SSID / Disconnect" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;exitX=0.5;exitY=1;entryX=0.5;entryY=1;" edge="1" parent="1" source="f-l1" target="f-l0">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="700" y="420" />
+              <mxPoint x="255" y="420" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="f-t12" value="Sensitive App Focused" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="1" source="f-l1" target="f-l2"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="f-t21" value="Unfocused (Untrusted Wi-Fi)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;exitX=0.5;exitY=1;entryX=0.5;entryY=1;" edge="1" parent="1" source="f-l2" target="f-l1">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="1140" y="460" />
+              <mxPoint x="700" y="460" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="f-t02" value="Sensitive App Focused (Trusted / Offline)" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;exitX=0.5;exitY=0;entryX=0.5;entryY=0;" edge="1" parent="1" source="f-l0" target="f-l2">
+          <mxGeometry relative="1" as="geometry">
+            <Array as="points">
+              <mxPoint x="255" y="95" />
+              <mxPoint x="1140" y="95" />
+            </Array>
+          </mxGeometry>
+        </mxCell>
+        <mxCell id="f-override" value="Manual Override (UI Selector / System Tray)&lt;br&gt;SecurityMode::ManualOverride(Level0 | Level1 | Level2) locks state until Auto-Context resumes" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fef3c7;strokeColor=#d97706;fontStyle=1;fontSize=12;" vertex="1" parent="1">
+          <mxGeometry x="340" y="540" width="720" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="f-m0" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;endArrow=classic;" edge="1" parent="1" source="f-override" target="f-l0"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="f-m1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;endArrow=classic;" edge="1" parent="1" source="f-override" target="f-l1"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="f-m2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;dashed=1;endArrow=classic;" edge="1" parent="1" source="f-override" target="f-l2"><mxGeometry relative="1" as="geometry" /></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page-traffic" name="Dual-Mode Traffic Morphing">
+    <mxGraphModel dx="1420" dy="820" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="820" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="t-title" value="&lt;b&gt;Pillar 3: Optional Dual-Mode Traffic Morphing Engine (Windows Release 1)&lt;/b&gt;" style="text;html=1;align=center;verticalAlign=middle;resizable=0;points=[];autosize=1;strokeColor=none;fillColor=none;fontSize=16;fontColor=#111827;" vertex="1" parent="1">
+          <mxGeometry x="360" y="20" width="680" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="t-modeA" value="Mode A — VPS Peer Mode (Full Synchronized WireGuard Chaffing)" style="rounded=1;whiteSpace=wrap;html=1;container=1;collapsible=0;verticalAlign=top;fillColor=#eff6ff;strokeColor=#2563eb;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="50" y="90" width="1300" height="290" as="geometry" />
+        </mxCell>
+        <mxCell id="t-wintun" value="Wintun Virtual NIC&lt;br&gt;(wintun.dll)&lt;br&gt;Captures Outbound IP" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#dbeafe;strokeColor=#1d4ed8;fontSize=11;" vertex="1" parent="t-modeA">
+          <mxGeometry x="30" y="65" width="180" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="t-codec" value="Mode A Frame Encoder (chaff.rs)&lt;br&gt;[0x5A | Flag | RealLen | Data | CSPRNG Pad]&lt;br&gt;Fixed Buckets: [512 B, 1400 B]&lt;br&gt;+ Idle 0x02 Chaff Scheduler" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#bfdbfe;strokeColor=#1d4ed8;fontSize=11;" vertex="1" parent="t-modeA">
+          <mxGeometry x="255" y="55" width="265" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="t-wg-c" value="boringtun Client&lt;br&gt;Userspace WireGuard&lt;br&gt;X25519 + ChaCha20-Poly1305&lt;br&gt;Key Loaded from *.wg.key" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#93c5fd;strokeColor=#1d4ed8;fontSize=11;" vertex="1" parent="t-modeA">
+          <mxGeometry x="565" y="55" width="215" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="t-wg-s" value="VPS Peer: noisy-crap-vps-stripper&lt;br&gt;boringtun Decrypt -&amp;gt; Decode 0x5A&lt;br&gt;0x02 Chaff Silently Dropped&lt;br&gt;0x01 Real Payload Unpadded" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#d1fae5;strokeColor=#047857;fontStyle=1;fontSize=11;" vertex="1" parent="t-modeA">
+          <mxGeometry x="855" y="55" width="245" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="t-inet" value="Clean Destination&lt;br&gt;Normal Internet Traffic" style="ellipse;whiteSpace=wrap;html=1;fillColor=#ecfdf5;strokeColor=#059669;fontSize=11;" vertex="1" parent="t-modeA">
+          <mxGeometry x="1145" y="70" width="130" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="t-ae1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="t-modeA" source="t-wintun" target="t-codec"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="t-ae2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="t-modeA" source="t-codec" target="t-wg-c"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="t-ae3" value="Uniform UDP" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="t-modeA" source="t-wg-c" target="t-wg-s"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="t-ae4" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="t-modeA" source="t-wg-s" target="t-inet"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="t-noteA" value="Sniffers observe constant-size encrypted UDP buckets over WireGuard; companion VPS removes chaff with zero application latency corruption (0.31 us/op codec)." style="text;html=1;align=left;verticalAlign=middle;fillColor=#ffffff;strokeColor=#93c5fd;rounded=1;fontSize=11;" vertex="1" parent="t-modeA">
+          <mxGeometry x="30" y="205" width="1240" height="50" as="geometry" />
+        </mxCell>
+        <mxCell id="t-modeB" value="Mode B — Serverless Fallback Mode (No VPS Required)" style="rounded=1;whiteSpace=wrap;html=1;container=1;collapsible=0;verticalAlign=top;fillColor=#fff7ed;strokeColor=#ea580c;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="50" y="420" width="1300" height="310" as="geometry" />
+        </mxCell>
+        <mxCell id="t-app" value="Local App Outbound&lt;br&gt;HTTPS / TLS (TCP/443)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="t-modeB">
+          <mxGeometry x="40" y="65" width="190" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="t-windiv" value="WinDivert.dll Intercept Hook&lt;br&gt;outbound and ip and tcp.DstPort == 443" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fed7aa;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="t-modeB">
+          <mxGeometry x="290" y="65" width="260" height="80" as="geometry" />
+        </mxCell>
+        <mxCell id="t-pad" value="RFC 7685 TLS Record Padding&lt;br&gt;Inject Ext 0x0015 -&amp;gt; 512B ClientHello&lt;br&gt;Uniform TLS AppData Segmentation&lt;br&gt;Recalculate IPv4 / TCP Checksums" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fdba74;strokeColor=#9a3412;fontSize=11;" vertex="1" parent="t-modeB">
+          <mxGeometry x="615" y="55" width="280" height="100" as="geometry" />
+        </mxCell>
+        <mxCell id="t-be1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="t-modeB" source="t-app" target="t-windiv"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="t-be2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="t-modeB" source="t-windiv" target="t-pad"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="t-hint" value="Activity Timing Hint" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="t-modeB">
+          <mxGeometry x="40" y="195" width="190" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="t-decoy" value="DecoyNoiseEngine (Tokio UDP)&lt;br&gt;Bandwidth Token Bucket (16..4096 kbps)&lt;br&gt;ChaCha20 512B / 1400B Jitter Bursts&lt;br&gt;Active (40-180ms) vs Idle (300-900ms)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fed7aa;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="t-modeB">
+          <mxGeometry x="290" y="185" width="280" height="95" as="geometry" />
+        </mxCell>
+        <mxCell id="t-sink" value="LAN Discard (UDP/9) /&lt;br&gt;Cover Documentation Target" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ffedd5;strokeColor=#c2410c;fontSize=11;" vertex="1" parent="t-modeB">
+          <mxGeometry x="635" y="195" width="240" height="75" as="geometry" />
+        </mxCell>
+        <mxCell id="t-be3" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="t-modeB" source="t-hint" target="t-decoy"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="t-be4" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="t-modeB" source="t-decoy" target="t-sink"><mxGeometry relative="1" as="geometry" /></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+  <diagram id="page-em" name="EM Shielding Pipeline">
+    <mxGraphModel dx="1420" dy="820" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1400" pageHeight="760" math="0" shadow="0">
+      <root>
+        <mxCell id="0" />
+        <mxCell id="1" parent="0" />
+        <mxCell id="e-title" value="&lt;b&gt;Pillar 1: Dual-Layer EM Shielding Pipeline (Anti-Van Eck Phreaking in Level 2)&lt;/b&gt;" style="text;html=1;align=center;verticalAlign=middle;resizable=0;points=[];autosize=1;strokeColor=none;fillColor=none;fontSize=16;fontColor=#111827;" vertex="1" parent="1">
+          <mxGeometry x="340" y="20" width="720" height="40" as="geometry" />
+        </mxCell>
+        <mxCell id="e-l1" value="Layer 1: Soft TEMPEST GPU Overlay (d3d11_overlay.rs + soft_tempest.hlsl)" style="rounded=1;whiteSpace=wrap;html=1;container=1;collapsible=0;verticalAlign=top;fillColor=#f5f3ff;strokeColor=#7c3aed;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="50" y="90" width="1300" height="280" as="geometry" />
+        </mxCell>
+        <mxCell id="e-seed" value="ChaCha20Rng Frame Seed&lt;br&gt;TempestParams cbuffer (b0)&lt;br&gt;uint4 seed + frame_index" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ede9fe;strokeColor=#6d28d9;fontSize=11;" vertex="1" parent="e-l1">
+          <mxGeometry x="30" y="70" width="210" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="e-vs" value="D3D11 VSMain&lt;br&gt;Full-Screen Triangle&lt;br&gt;(SV_VertexID, Zero VBO)&lt;br&gt;Target Window / Full Display" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ddd6fe;strokeColor=#6d28d9;fontSize=11;" vertex="1" parent="e-l1">
+          <mxGeometry x="290" y="70" width="220" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="e-ps" value="D3D11 PSMain (soft_tempest.hlsl)&lt;br&gt;1. PCG Hash Temporal LSB Dither (1-2 bits)&lt;br&gt;2. Spatial Edge Soften (alpha &amp;lt;= 0.035)&lt;br&gt;3. Premultiplied RGBA Output" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#c4b5fd;strokeColor=#5b21b6;fontStyle=1;fontSize=11;" vertex="1" parent="e-l1">
+          <mxGeometry x="565" y="60" width="290" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="e-dwm" value="DWM Click-Through SwapChain&lt;br&gt;WS_EX_LAYERED | TRANSPARENT | TOPMOST&lt;br&gt;Present(1, 0) Refresh Sync (136.5 FPS)&lt;br&gt;Breaks Multi-Frame SDR Averaging" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ede9fe;strokeColor=#6d28d9;fontSize=11;" vertex="1" parent="e-l1">
+          <mxGeometry x="915" y="60" width="350" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="e-pe1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="e-l1" source="e-seed" target="e-vs"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e-pe2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="e-l1" source="e-vs" target="e-ps"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e-pe3" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="e-l1" source="e-ps" target="e-dwm"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e-l1-note" value="Invisible to human eyes while randomizing HDMI/DisplayPort/eDP pixel-clock LSB harmonics across frames." style="text;html=1;align=left;verticalAlign=middle;fillColor=#ffffff;strokeColor=#c4b5fd;rounded=1;fontSize=11;" vertex="1" parent="e-l1">
+          <mxGeometry x="30" y="205" width="1235" height="45" as="geometry" />
+        </mxCell>
+        <mxCell id="e-l2" value="Layer 2: Optional Reverse-AirHopper DRAM/L3 Bus Masking (bus_masking.rs)" style="rounded=1;whiteSpace=wrap;html=1;container=1;collapsible=0;verticalAlign=top;fillColor=#fef2f2;strokeColor=#dc2626;fontStyle=1;fontSize=13;" vertex="1" parent="1">
+          <mxGeometry x="50" y="420" width="1300" height="250" as="geometry" />
+        </mxCell>
+        <mxCell id="e-cv" value="Condvar Wakeup Gate&lt;br&gt;Parked 0.00% CPU at L0/L1&lt;br&gt;Wakes on Level 2 + Toggle" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fee2e2;strokeColor=#b91c1c;fontSize=11;" vertex="1" parent="e-l2">
+          <mxGeometry x="30" y="70" width="230" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="e-arena" value="16 MiB Heap Arena (&amp;gt; L3 Cache)&lt;br&gt;64-Byte Cache-Line Stride (8 x u64)&lt;br&gt;BELOW_NORMAL Thread Priority" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fecaca;strokeColor=#b91c1c;fontSize=11;" vertex="1" parent="e-l2">
+          <mxGeometry x="335" y="70" width="275" height="90" as="geometry" />
+        </mxCell>
+        <mxCell id="e-burst" value="ChaCha20 Randomized Memory Bursts&lt;br&gt;Read-Modify-Write + Randomized Sleep Jitter&lt;br&gt;Elevates Localized 1-3 m VHF/UHF Noise Floor&lt;br&gt;(Measured 0.27% Worker CPU @ 0.25 Duty)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#fca5a5;strokeColor=#991b1b;fontStyle=1;fontSize=11;" vertex="1" parent="e-l2">
+          <mxGeometry x="685" y="60" width="330" height="110" as="geometry" />
+        </mxCell>
+        <mxCell id="e-be1" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="e-l2" source="e-cv" target="e-arena"><mxGeometry relative="1" as="geometry" /></mxCell>
+        <mxCell id="e-be2" style="edgeStyle=orthogonalEdgeStyle;rounded=0;html=1;endArrow=classic;" edge="1" parent="e-l2" source="e-arena" target="e-burst"><mxGeometry relative="1" as="geometry" /></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
