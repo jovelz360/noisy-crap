@@ -2018,8 +2018,11 @@ dependencies = [
  "async-trait",
  "noisy-crap-core",
  "noisy-crap-ipc",
+ "rand",
+ "rand_chacha",
  "tokio",
  "tracing",
+ "windows",
  "windows-sys 0.61.2",
 ]
 
