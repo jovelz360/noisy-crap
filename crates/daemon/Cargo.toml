@@ -12,6 +12,16 @@ tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde_json.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+
+[[bin]]
+name = "noisy-crap-daemon"
+path = "src/main.rs"
+
+[[bin]]
+name = "noisy-crap-bench"
+path = "src/bin/profile_levels.rs"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 noisy-crap-win.workspace = true

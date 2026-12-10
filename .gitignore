@@ -9,3 +9,4 @@ Thumbs.db
 .env
 .env.*
 *.wg.key
+apps/desktop/src-tauri/binaries/

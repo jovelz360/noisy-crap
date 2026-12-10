@@ -1,19 +1,14 @@
-mod config_store;
-mod ipc_server;
-mod policy;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use noisy_crap_core::PlatformBackend;
+use noisy_crap_daemon::config_store::ConfigStore;
+use noisy_crap_daemon::ipc_server::{default_ipc_endpoint, run_ipc_server};
+use noisy_crap_daemon::policy::DaemonController;
 use noisy_crap_ipc::PROTOCOL_VERSION;
 use tokio::sync::watch;
 use tracing::{error, info, warn};
-
-use crate::config_store::ConfigStore;
-use crate::ipc_server::{default_ipc_endpoint, run_ipc_server};
-use crate::policy::DaemonController;
 
 fn build_platform_backend() -> PlatformBackend {
     #[cfg(target_os = "windows")]

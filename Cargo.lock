@@ -2184,6 +2184,8 @@ dependencies = [
  "noisy-crap-ipc",
  "noisy-crap-linux",
  "noisy-crap-win",
+ "rand",
+ "rand_chacha",
  "serde_json",
  "tokio",
  "tracing",

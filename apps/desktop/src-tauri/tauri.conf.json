@@ -24,12 +24,23 @@
     }
   },
   "bundle": {
-    "active": false,
-    "targets": "all",
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "shortDescription": "Zero-Silhouette software-only EM, RF, and traffic camouflage suite",
+    "longDescription": "Noisy Crap (Zero-Silhouette) defends Windows and Linux endpoints against EM eavesdropping, passive Wi-Fi/Bluetooth tracking, and encrypted traffic fingerprinting.",
+    "publisher": "Noisy Crap Project",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser"
+      },
+      "wix": {
+        "language": "en-US"
+      }
+    }
   }
 }
