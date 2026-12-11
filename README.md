@@ -1,5 +1,7 @@
 # Noisy Crap — Zero-Silhouette
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
+
 **Zero-Silhouette Camouflage: Software Framework for EM Masking, RF Footprint Reduction, and Traffic Morphing**
 
 > *Release 1 (Windows `v0.1.0`) and Release 2 (Linux) implemented behind a shared Rust core. Zero external hardware, zero cloud dependencies, `< 0.5%` CPU at Level 0, `< 1%` at Level 1, and `< 0.5%` measured (`< 10%` budget) in Level 2.*
@@ -163,3 +165,9 @@ sudo ./scripts/linux/install-service.sh
 4. Guri, M., Kedma, G., Kachlon, A., & Elovici, Y. (2014). *AirHopper: Bridging the Air-Gap between Isolated Networks and Mobile Phones using Radio Frequencies.* IEEE MALWARE.
 5. Juarez, M., Imani, M., Perry, M., Diaz, C., & Wright, M. (2016). *Toward an Efficient Website Fingerprinting Defense (WTF-PAD).* ESORICS.
 6. Antonioli, D., Tippenhauer, N. O., & Rasmussen, K. B. (2019). *The KNOB is Broken: Exploiting Low Entropy in the Encryption Key Negotiation of Bluetooth BR/EDR.* USENIX Security Symposium.
+
+---
+
+## 11. License
+
+Licensed under the [MIT License](LICENSE).
