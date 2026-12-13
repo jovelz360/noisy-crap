@@ -6,7 +6,16 @@
 
 > *Release 1 (Windows `v0.1.0`) and Release 2 (Linux) implemented behind a shared Rust core. Zero external hardware, zero cloud dependencies, `< 0.5%` CPU at Level 0, `< 1%` at Level 1, and `< 0.5%` measured (`< 10%` budget) in Level 2.*
 
-
+<table width="100%">
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/dashboard-overview.jpg" alt="Noisy Crap — Live Telemetry, Security State, EM Shielding &amp; Wi-Fi RF Footprint" width="100%" />
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/dashboard-controls.png" alt="Noisy Crap — Traffic Morphing, Bluetooth Guard &amp; Sensitive App Watchlist" width="100%" />
+    </td>
+  </tr>
+</table>
 
 ---
 
