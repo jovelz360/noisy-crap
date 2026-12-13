@@ -6,6 +6,8 @@
 
 > *Release 1 (Windows `v0.1.0`) and Release 2 (Linux) implemented behind a shared Rust core. Zero external hardware, zero cloud dependencies, `< 0.5%` CPU at Level 0, `< 1%` at Level 1, and `< 0.5%` measured (`< 10%` budget) in Level 2.*
 
+![Noisy Crap — Zero-Silhouette Live Dashboard](docs/screenshots/dashboard-live.png)
+
 ---
 
 ## 1. Abstract & Motivation
