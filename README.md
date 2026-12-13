@@ -10,7 +10,7 @@
 
 ---
 
-## 1. Abstract & Motivation
+## 1. Abstract
 
 Cheap Software-Defined Radios (SDRs) and portable Wi-Fi capture tools have made passive electromagnetic (EM) eavesdropping and wireless traffic analysis practical against commodity laptops. While a common instinct is to run background software that emits short-range RF noise to blind nearby sniffers, **that approach fails due to basic physics, locked Wi-Fi firmware, and telecommunications law.**
 
