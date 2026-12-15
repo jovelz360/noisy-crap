@@ -70,8 +70,8 @@ Zero-Silhouette replaces jamming with four purely software-defined defensive lay
 - **Band Locking & Identity Hardening:** Supports user locking to **2.4 GHz Only**, **5 GHz Only** (which naturally attenuates faster through walls without forcing low MCS nearby), or **Dual Band**, suppresses background SSID probe scanning, and enables per-session MAC randomization.
 
 ### 4.3 Optional Dual-Mode Traffic Morphing
-- **Mode A — VPS Peer Mode (Full Synchronized Chaffing):** Routes traffic through a local TUN interface (`wintun` on Windows, `/dev/net/tun` on Linux) and userspace WireGuard (`boringtun`) to a user-owned VPS running `noisy-crap-vps-stripper`. Real uplink packets are framed with a `0x5A` header and padded into fixed size buckets (default `[512, 1400]` B), with adaptive CSPRNG chaff injected in idle gaps [5] and silently stripped by the VPS peer. *(Bidirectional downlink chaffing from VPS → client daemon is the planned extension for AP→client traffic-analysis defense; see Section 7.)*
-- **Mode B — Serverless Mode (No VPS Required):** Provides two selectable local defenses: **RFC 7685 TLS Record Padding** + uniform segmentation via `WinDivert`, and bandwidth-capped **Local Decoy Noise** timed asynchronously around user activity.
+- **Mode A — VPS Peer Mode (Full Synchronized Chaffing):** Routes traffic through a local TUN interface (`wintun` on Windows, `/dev/net/tun` MTU `1350` on Linux) and userspace WireGuard (`boringtun`) to a user-owned VPS running `noisy-crap-vps-stripper`. Real uplink packets are framed with a `0x5A` header and padded into MTU-safe fixed size buckets (default `[512, 1360]` B), with adaptive CSPRNG chaff injected in idle gaps [5] and silently stripped after Noise authentication by the VPS peer. *(Bidirectional downlink chaffing from VPS → client daemon is the planned extension for AP→client traffic-analysis defense; see Section 7.)*
+- **Mode B — Serverless Mode (No VPS Required):** Provides two selectable local defenses: **payload-preserving TCP/TLS segmentation** via `WinDivert` on Windows (and non-mutating `nftables`/`NFQUEUE` packet-cadence monitoring on Linux, leaving TLS handshake bytes untouched at L3 so TCP SEQ/ACK and TLS 1.2/1.3 `Finished` transcripts remain intact; the standalone RFC 7685 `ClientHello` codec helper is retained and unit-tested separately), and bandwidth-capped **Local Decoy Noise** (`TTL=1` LAN-scoped bursts or cover traffic) timed asynchronously around user activity.
 
 ### 4.4 Bluetooth Zero-Leakage Gating
 - Enforces **non-discoverable / non-connectable** mode by default (unless a user-initiated temporary pairing window is opened), auto-sleeps idle adapters after a configurable timeout with zero active connections, and enforces **LE Secure Connections Only** / strong link-key length (`BTHPORT` KNOB mitigation [6]).
@@ -82,11 +82,11 @@ Zero-Silhouette replaces jamming with four purely software-defined defensive lay
 
 | Security State | Auto-Context Trigger | Active Defenses | Target CPU | Measured R1 CPU (12-core, `--release`) | Measured RAM |
 | --- | --- | --- | --- | --- | --- |
-| **Level 0: Dormant** | Trusted SSID / startup default | Probe suppression, BT auto-cloak, strict encryption alerts | `< 0.5%` | **0.000%** | **14.95 MB** |
-| **Level 1: Public Shield** | Untrusted / public Wi-Fi | Level 0 + Dynamic RSSI-guided TX power shrinking, band lock, MAC randomization | `~1%` | **0.000%** | **15.07 MB** |
-| **Level 2: Phantom Mode** | Watchlisted sensitive app in focus | Level 1 + D3D11 Soft TEMPEST overlay, optional DRAM/L3 EMI masking, Traffic Morphing | `< 10%` | **0.461%** | **78.39 MB** |
+| **Level 0: Dormant** | Trusted SSID / startup default | Probe suppression, BT auto-cloak, strict encryption alerts | `< 0.5%` | **0.000%** | **12.87 MB** |
+| **Level 1: Public Shield** | Untrusted / public Wi-Fi | Level 0 + Dynamic RSSI-guided TX power shrinking, band lock, MAC randomization | `~1%` | **0.103%** | **13.03 MB** |
+| **Level 2: Phantom Mode** | Watchlisted sensitive app in focus | Level 1 + D3D11 Soft TEMPEST overlay, optional DRAM/L3 EMI masking, Traffic Morphing | `< 10%` | **1.593%** | **76.34 MB** |
 
-*(Micro-benchmarks across 10,000 iterations: Mode A Chaff Encode+Decode `0.31 us/op`, Mode B RFC 7685 TLS ClientHello Padding `0.27 us/op`, Named Pipe IPC Frame Roundtrip `0.97 us/op`. See [docs/benchmarks-windows-r1.md](docs/benchmarks-windows-r1.md).)*
+*(Micro-benchmarks across 10,000 iterations: Mode A Chaff Encode+Decode `0.45 us/op`, Mode B RFC 7685 TLS ClientHello Padding `0.21 us/op`, Named Pipe IPC Frame Roundtrip `0.72 us/op`. See [docs/benchmarks-windows-r1.md](docs/benchmarks-windows-r1.md).)*
 
 Users can toggle **Auto-Context Mode** or manually lock **Level 0**, **Level 1**, or **Level 2** directly from the dark-mode desktop UI or system tray.
 

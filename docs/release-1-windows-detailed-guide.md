@@ -180,26 +180,26 @@ Implemented in `crates/shared-ipc/src/chaff.rs`, `crates/platform-win/src/traffi
 ```mermaid
 flowchart TB
     subgraph MODE_A["Mode A: VPS Peer Mode (Full Synchronized Chaffing)"]
-        TUN["Local Wintun Adapter<br/>wintun.dll"] --> PAD_A["Frame Codec 0x5A<br/>Pad Real (0x01) -> [512, 1400] B +<br/>Adaptive Chaff (0x02) Bursts"]
+        TUN["Local Wintun Adapter<br/>wintun.dll"] --> PAD_A["Frame Codec 0x5A<br/>Pad Real (0x01) -> [512, 1360] B +<br/>Adaptive Chaff (0x02) Bursts"]
         PAD_A --> WG_C["boringtun Userspace WireGuard<br/>Encrypted UDP Transport"]
         WG_C -->|"Uniform Fixed-Size UDP"| WG_S["VPS: boringtun Decrypt"]
         WG_S --> STRIP["noisy-crap-vps-stripper<br/>Drops 0x02 Chaff, Forwards 0x01 Real"]
     end
 
     subgraph MODE_B["Mode B: Serverless Fallback (No VPS Required)"]
-        WD["WinDivert Network Hook<br/>WinDivert.dll (Outbound TCP/443)"] --> TLS["RFC 7685 TLS ClientHello Padding<br/>(0x0015) + Record Segmentation"]
-        DECOY["DecoyNoiseEngine (Tokio UDP)<br/>Activity-Aware Token Bucket (kbps cap)"] --> SINK["LAN Discard / Documentation Sink"]
+        WD["WinDivert Network Hook<br/>WinDivert.dll (Outbound TCP/443)"] --> TLS["Uniform TLS Record Segmentation<br/>(Payload-Preserving TCP Split)"]
+        DECOY["DecoyNoiseEngine (Tokio UDP)<br/>Activity-Aware Token Bucket (kbps cap)"] --> SINK["LAN TTL=1 / Documentation Sink"]
     end
 ```
 
 ### Mode A — Synchronized WireGuard Chaffing (`vps_tunnel.rs` + `wintun_ffi.rs` + `vps-chaff-stripper`)
 - **Chaff Frame Wire Format (`chaff.rs`):** `[Magic: 0x5A (1B) | Flags: 0x01 Real / 0x02 Chaff (1B) | RealLen: u16 BE (2B) | Payload | CSPRNG Tail Padding]` wrapped inside an inner IPv4/UDP packet (`CHAFF_INNER_UDP_PORT = 51821`) routed through `boringtun` (`0.7.1`).
-- **Sender (`vps_tunnel.rs`):** Dynamically loads `wintun.dll`, reads `.wg.key` + `VpsPeerConfig`, pads outgoing IP packets to configured fixed buckets (default `[512, 1400]` B), and runs an adaptive `tokio` chaff loop capped by `bandwidth_cap_kbps`.
-- **VPS Stripper (`crates/vps-chaff-stripper/src/main.rs`):** Standalone Linux-compatible Rust binary (`--generate-keys <ENDPOINT>`, `--self-test`, systemd unit under `scripts/vps/`) that runs a matching `boringtun` UDP peer, drops `FLAG_CHAFF (0x02)` frames silently, and extracts & unpads `FLAG_REAL (0x01)` payloads.
+- **Sender (`vps_tunnel.rs`):** Loads `wintun.dll` strictly from application/driver directories (no CWD fallback), reads `.wg.key` + `VpsPeerConfig`, pads outgoing IP packets to configured MTU-safe fixed buckets (default `[512, 1360]` B), auto-rehandshakes on `ConnectionExpired`, and runs an adaptive weighted `tokio` chaff loop capped by `bandwidth_cap_kbps`.
+- **VPS Stripper (`crates/vps-chaff-stripper/src/main.rs`):** Standalone Linux-compatible Rust binary (`--generate-keys <ENDPOINT>`, `--self-test`, systemd unit under `scripts/vps/`) that runs a matching `boringtun` UDP peer, latches `peer_addr` strictly after Noise authentication succeeds, drops `FLAG_CHAFF (0x02)` frames silently, and extracts & unpads `FLAG_REAL (0x01)` payloads.
 
 ### Mode B — Serverless Fallback (`tls_padding.rs` + `decoy_noise.rs` + `windivert_ffi.rs`)
-- **TLS Record Padding (`tls_padding.rs`):** Loads `WinDivert.dll` on outbound TCP/443 (`outbound and ip and tcp.DstPort == 443 and tcp.PayloadLength > 0`), injects RFC 7685 TLS Padding extensions (`0x0015`) into ClientHello packets (expanding to 512 B) and segments/pads Application Data records while recalculating IPv4/TCP checksums cleanly.
-- **Local Decoy Noise (`decoy_noise.rs`):** Async UDP burst engine constrained by a byte-token bucket (`bandwidth_cap_kbps`, clamped `16..4096`), emitting randomized 512 B / 1400 B bursts faster (`40–180 ms`) around active user bursts (`notify_activity_hint()`) and slower (`300–900 ms`) during idle periods.
+- **TLS Record Segmentation (`tls_padding.rs`):** Loads `WinDivert.dll` on outbound TCP/443 (`outbound and ip and tcp.DstPort == 443 and tcp.PayloadLength > 0`), applies payload-preserving uniform TCP segmentation (`segment_tls_app_data_packet`) on oversized Application Data records without mutating `ClientHello` bytes in-flight (preserving TCP SEQ/ACK & TLS transcript hashes; the standalone `pad_tls_client_hello_packet` RFC 7685 helper remains unit-tested separately), and cleanly unblocks via `WinDivertShutdown` on teardown.
+- **Local Decoy Noise (`decoy_noise.rs`):** Async UDP burst engine constrained by a byte-token bucket (`bandwidth_cap_kbps`, clamped `16..4096`, `TTL=1` enforced on `LanDummyBursts`), emitting randomized 512 B / 1400 B bursts faster (`40–180 ms`) around active user bursts (`notify_activity_hint()`) and slower (`300–900 ms`) during idle periods.
 
 ---
 
@@ -224,10 +224,10 @@ flowchart TB
 - **Live UDP loopback tests:** `mode_a_boringtun_end_to_end_padded_and_chaff_loopback` (`noisy-crap-win`) and `loopback_wireguard_stripper_drops_chaff_and_recovers_real` (`noisy-crap-vps-stripper`) both pass over real encrypted WireGuard tunnels.
 
 ### Measured Windows Benchmarks (`noisy-crap-bench --release`)
-- **Level 0 (Dormant):** `0.000%` CPU, `14.95 MB` RAM (`< 0.5%` budget PASS)
-- **Level 1 (Public Shield):** `0.000%` CPU, `15.07 MB` RAM (`~1%` budget PASS)
-- **Level 2 (Phantom Mode):** `0.461%` CPU (`136.5 FPS` D3D11 overlay + `0.27%` bus masking + 86 Mode B decoy bursts), `78.39 MB` RAM (`< 10%` budget PASS)
-- **10k Micro-benchmarks:** Mode A Chaff Codec `0.31 us/op`, Mode B RFC 7685 ClientHello Padding `0.27 us/op`, Named Pipe IPC Roundtrip `0.97 us/op`.
+- **Level 0 (Dormant):** `0.000%` CPU, `12.87 MB` RAM (`< 0.5%` budget PASS)
+- **Level 1 (Public Shield):** `0.103%` CPU, `13.03 MB` RAM (`~1%` budget PASS)
+- **Level 2 (Phantom Mode):** `1.593%` CPU (`107.9 FPS` D3D11 overlay + `0.25%` bus masking + 85 Mode B decoy bursts), `76.34 MB` RAM (`< 10%` budget PASS)
+- **10k Micro-benchmarks:** Mode A Chaff Codec (`512B/1360B`) `0.45 us/op`, Mode B RFC 7685 ClientHello Padding `0.21 us/op`, Named Pipe IPC Roundtrip `0.72 us/op`.
 
 ### Packaging & Deployment Scripts
 - **Installers built via `scripts/windows/build-release.ps1`:**

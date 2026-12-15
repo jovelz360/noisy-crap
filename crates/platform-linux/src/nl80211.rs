@@ -27,16 +27,17 @@ pub const NL80211_ATTR_WIPHY: u16 = 1;
 pub const NL80211_ATTR_IFINDEX: u16 = 3;
 pub const NL80211_ATTR_WIPHY_FREQ: u16 = 38;
 pub const NL80211_ATTR_STA_INFO: u16 = 21;
-pub const NL80211_ATTR_WIPHY_RTS_THRESHOLD: u16 = 56;
-pub const NL80211_ATTR_WIPHY_TX_POWER_SETTING: u16 = 96;
-pub const NL80211_ATTR_WIPHY_TX_POWER_LEVEL: u16 = 97;
+// Linux UAPI <linux/nl80211.h> exact attribute identifiers
+pub const NL80211_ATTR_WIPHY_RTS_THRESHOLD: u16 = 64;
+pub const NL80211_ATTR_WIPHY_TX_POWER_SETTING: u16 = 97;
+pub const NL80211_ATTR_WIPHY_TX_POWER_LEVEL: u16 = 98;
 
 pub const NL80211_TX_POWER_LIMITED: u32 = 1;
 pub const NL80211_RTS_THRESHOLD_DISABLE: u32 = u32::MAX;
 
 pub const NL80211_STA_INFO_SIGNAL: u16 = 7;
 pub const NL80211_STA_INFO_TX_BITRATE: u16 = 8;
-pub const NL80211_STA_INFO_TX_PACKETS: u16 = 9;
+pub const NL80211_STA_INFO_TX_PACKETS: u16 = 10;
 pub const NL80211_STA_INFO_TX_RETRIES: u16 = 11;
 pub const NL80211_STA_INFO_TX_FAILED: u16 = 12;
 
@@ -53,17 +54,17 @@ fn nla_align(len: usize) -> usize {
     (len + 3) & !3
 }
 
-/// Append a 4-byte-aligned Netlink attribute (`nlattr`) to `dst`.
+/// Append a 4-byte-aligned Netlink attribute (`nlattr`, host native byte order) to `dst`.
 pub fn push_nla(dst: &mut Vec<u8>, attr_type: u16, payload: &[u8]) {
     let total_len = NLA_HDRLEN + payload.len();
-    dst.extend_from_slice(&(total_len as u16).to_le_bytes());
-    dst.extend_from_slice(&attr_type.to_le_bytes());
+    dst.extend_from_slice(&(total_len as u16).to_ne_bytes());
+    dst.extend_from_slice(&attr_type.to_ne_bytes());
     dst.extend_from_slice(payload);
     let pad = nla_align(total_len) - total_len;
     dst.resize(dst.len() + pad, 0);
 }
 
-/// Build a Generic Netlink (`nlmsghdr` + `genlmsghdr` + NLA payload) packet.
+/// Build a Generic Netlink (`nlmsghdr` + `genlmsghdr` + NLA payload) packet in host native endianness.
 pub fn build_genl_message(
     family_id: u16,
     flags: u16,
@@ -73,16 +74,16 @@ pub fn build_genl_message(
 ) -> Vec<u8> {
     let total_len = (NLMSG_HDRLEN + GENL_HDRLEN + attrs.len()) as u32;
     let mut msg = Vec::with_capacity(total_len as usize);
-    // nlmsghdr (16 bytes)
-    msg.extend_from_slice(&total_len.to_le_bytes());
-    msg.extend_from_slice(&family_id.to_le_bytes());
-    msg.extend_from_slice(&flags.to_le_bytes());
-    msg.extend_from_slice(&seq.to_le_bytes());
-    msg.extend_from_slice(&0u32.to_le_bytes()); // nlmsg_pid = 0 (kernel)
+    // nlmsghdr (16 bytes, host byte order)
+    msg.extend_from_slice(&total_len.to_ne_bytes());
+    msg.extend_from_slice(&family_id.to_ne_bytes());
+    msg.extend_from_slice(&flags.to_ne_bytes());
+    msg.extend_from_slice(&seq.to_ne_bytes());
+    msg.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_pid = 0 (kernel)
     // genlmsghdr (4 bytes): cmd, version=1, reserved=0
     msg.push(cmd);
     msg.push(1);
-    msg.extend_from_slice(&0u16.to_le_bytes());
+    msg.extend_from_slice(&0u16.to_ne_bytes());
     msg.extend_from_slice(attrs);
     msg
 }
@@ -91,8 +92,8 @@ pub fn build_genl_message(
 pub fn parse_nla_attributes(mut data: &[u8]) -> Vec<NetlinkAttr<'_>> {
     let mut out = Vec::new();
     while data.len() >= NLA_HDRLEN {
-        let len = u16::from_le_bytes([data[0], data[1]]) as usize;
-        let attr_type = u16::from_le_bytes([data[2], data[3]]) & 0x3FFF;
+        let len = u16::from_ne_bytes([data[0], data[1]]) as usize;
+        let attr_type = u16::from_ne_bytes([data[2], data[3]]) & 0x3FFF;
         if len < NLA_HDRLEN || len > data.len() {
             break;
         }
@@ -126,7 +127,7 @@ pub fn parse_nl80211_family_id_response(genl_body: &[u8]) -> Option<u16> {
     }
     for attr in parse_nla_attributes(&genl_body[GENL_HDRLEN..]) {
         if attr.attr_type == CTRL_ATTR_FAMILY_ID && attr.payload.len() >= 2 {
-            return Some(u16::from_le_bytes([attr.payload[0], attr.payload[1]]));
+            return Some(u16::from_ne_bytes([attr.payload[0], attr.payload[1]]));
         }
     }
     None
@@ -137,13 +138,13 @@ pub fn build_set_tx_power_mbm_msg(family_id: u16, ifindex: u32, dbm: i32, seq: u
     let clamped_dbm = dbm.clamp(1, 30);
     let mbm = (clamped_dbm as u32) * 100;
     let mut attrs = Vec::new();
-    push_nla(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_le_bytes());
+    push_nla(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
     push_nla(
         &mut attrs,
         NL80211_ATTR_WIPHY_TX_POWER_SETTING,
-        &NL80211_TX_POWER_LIMITED.to_le_bytes(),
+        &NL80211_TX_POWER_LIMITED.to_ne_bytes(),
     );
-    push_nla(&mut attrs, NL80211_ATTR_WIPHY_TX_POWER_LEVEL, &mbm.to_le_bytes());
+    push_nla(&mut attrs, NL80211_ATTR_WIPHY_TX_POWER_LEVEL, &mbm.to_ne_bytes());
     build_genl_message(
         family_id,
         NLM_F_REQUEST | NLM_F_ACK,
@@ -163,11 +164,11 @@ pub fn build_set_rts_threshold_msg(
 ) -> Vec<u8> {
     let raw_threshold = threshold_bytes.unwrap_or(NL80211_RTS_THRESHOLD_DISABLE);
     let mut attrs = Vec::new();
-    push_nla(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_le_bytes());
+    push_nla(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
     push_nla(
         &mut attrs,
         NL80211_ATTR_WIPHY_RTS_THRESHOLD,
-        &raw_threshold.to_le_bytes(),
+        &raw_threshold.to_ne_bytes(),
     );
     build_genl_message(
         family_id,
@@ -181,7 +182,7 @@ pub fn build_set_rts_threshold_msg(
 /// Construct `NL80211_CMD_STOP_SCHED_SCAN` to cancel background scheduled SSID probing on `ifindex`.
 pub fn build_stop_sched_scan_msg(family_id: u16, ifindex: u32, seq: u32) -> Vec<u8> {
     let mut attrs = Vec::new();
-    push_nla(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_le_bytes());
+    push_nla(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
     build_genl_message(
         family_id,
         NLM_F_REQUEST | NLM_F_ACK,
@@ -207,10 +208,10 @@ fn parse_nl80211_rate_info_mbps(rate_attrs: &[u8]) -> Option<f32> {
     for r in parse_nla_attributes(rate_attrs) {
         match r.attr_type {
             NL80211_RATE_INFO_BITRATE32 if r.payload.len() >= 4 => {
-                rate_100kbps_u32 = Some(u32::from_le_bytes(r.payload[..4].try_into().unwrap()));
+                rate_100kbps_u32 = Some(u32::from_ne_bytes(r.payload[..4].try_into().unwrap()));
             }
             NL80211_RATE_INFO_BITRATE if r.payload.len() >= 2 => {
-                rate_100kbps_u16 = Some(u16::from_le_bytes(r.payload[..2].try_into().unwrap()));
+                rate_100kbps_u16 = Some(u16::from_ne_bytes(r.payload[..2].try_into().unwrap()));
             }
             _ => {}
         }
@@ -226,7 +227,7 @@ pub fn parse_nl80211_station_metrics(genl_attrs: &[u8]) -> StationSignalStats {
     let mut stats = StationSignalStats::default();
     for attr in parse_nla_attributes(genl_attrs) {
         if attr.attr_type == NL80211_ATTR_WIPHY_FREQ && attr.payload.len() >= 4 {
-            stats.freq_mhz = Some(u32::from_le_bytes(attr.payload[..4].try_into().unwrap()));
+            stats.freq_mhz = Some(u32::from_ne_bytes(attr.payload[..4].try_into().unwrap()));
         } else if attr.attr_type == NL80211_ATTR_STA_INFO {
             for sta_attr in parse_nla_attributes(attr.payload) {
                 match sta_attr.attr_type {
@@ -238,15 +239,15 @@ pub fn parse_nl80211_station_metrics(genl_attrs: &[u8]) -> StationSignalStats {
                     }
                     NL80211_STA_INFO_TX_PACKETS if sta_attr.payload.len() >= 4 => {
                         stats.tx_packets =
-                            Some(u32::from_le_bytes(sta_attr.payload[..4].try_into().unwrap()));
+                            Some(u32::from_ne_bytes(sta_attr.payload[..4].try_into().unwrap()));
                     }
                     NL80211_STA_INFO_TX_RETRIES if sta_attr.payload.len() >= 4 => {
                         stats.tx_retries =
-                            Some(u32::from_le_bytes(sta_attr.payload[..4].try_into().unwrap()));
+                            Some(u32::from_ne_bytes(sta_attr.payload[..4].try_into().unwrap()));
                     }
                     NL80211_STA_INFO_TX_FAILED if sta_attr.payload.len() >= 4 => {
                         stats.tx_failed =
-                            Some(u32::from_le_bytes(sta_attr.payload[..4].try_into().unwrap()));
+                            Some(u32::from_ne_bytes(sta_attr.payload[..4].try_into().unwrap()));
                     }
                     _ => {}
                 }
@@ -300,10 +301,11 @@ pub fn compute_packet_loss_percent(
 ) -> f32 {
     let d_tx = curr_tx.saturating_sub(prev_tx);
     let d_fail = curr_failed.saturating_sub(prev_failed);
-    if d_tx == 0 {
+    let total = d_tx.saturating_add(d_fail);
+    if total == 0 {
         0.0
     } else {
-        ((d_fail as f32 / d_tx as f32) * 100.0).clamp(0.0, 100.0)
+        ((d_fail as f32 / total as f32) * 100.0).clamp(0.0, 100.0)
     }
 }
 
@@ -498,16 +500,24 @@ pub mod live {
             let mut done = false;
             while !done {
                 let n = libc::recv(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0);
-                if n <= 0 {
+                if n < 0 {
+                    let err = *libc::__errno_location();
+                    if err == libc::EINTR {
+                        continue;
+                    }
+                    libc::close(fd);
+                    return Err(format!("netlink recv failed: errno {err}"));
+                }
+                if n == 0 {
                     break;
                 }
                 let mut offset = 0usize;
                 let received = n as usize;
                 while offset + NLMSG_HDRLEN <= received {
-                    let msg_len = u32::from_le_bytes(
+                    let msg_len = u32::from_ne_bytes(
                         buf[offset..offset + 4].try_into().unwrap(),
                     ) as usize;
-                    let msg_type = u16::from_le_bytes([buf[offset + 4], buf[offset + 5]]);
+                    let msg_type = u16::from_ne_bytes([buf[offset + 4], buf[offset + 5]]);
                     if msg_len < NLMSG_HDRLEN || offset + msg_len > received {
                         break;
                     }
@@ -515,7 +525,7 @@ pub mod live {
                     if msg_type == NLMSG_ERROR {
                         if payload.len() >= 4 {
                             let errno_val =
-                                i32::from_le_bytes(payload[..4].try_into().unwrap());
+                                i32::from_ne_bytes(payload[..4].try_into().unwrap());
                             if errno_val != 0 {
                                 libc::close(fd);
                                 return Err(format!("nl80211 kernel error: {}", -errno_val));
@@ -527,7 +537,7 @@ pub mod live {
                     } else {
                         frames.push(payload.to_vec());
                         // Non-dump replies may finish on the first message without ACK if NLM_F_ACK unset
-                        if u16::from_le_bytes([req[6], req[7]]) & NLM_F_DUMP == 0 {
+                        if u16::from_ne_bytes([req[6], req[7]]) & NLM_F_DUMP == 0 {
                             done = true;
                         }
                     }
@@ -536,6 +546,9 @@ pub mod live {
             }
 
             libc::close(fd);
+            if !done {
+                return Err("unacknowledged/truncated netlink response".to_string());
+            }
             Ok(frames)
         }
     }
@@ -614,7 +627,7 @@ pub mod live {
             WifiBandPreference::Band5GhzOnly => {
                 "5180 5200 5220 5240 5260 5280 5300 5320 5500 5520 5540 5560 5745 5765 5785 5805 5825"
             }
-            WifiBandPreference::DualBand => "",
+            WifiBandPreference::DualBand => "NULL",
         };
         let out = Command::new("wpa_cli")
             .args(["-i", &iface, "set", "freq_list", freq_list])
@@ -640,6 +653,9 @@ pub mod live {
         } else {
             let _ = Command::new("wpa_cli")
                 .args(["-i", &iface, "set", "mac_addr", "0"])
+                .output();
+            let _ = Command::new("wpa_cli")
+                .args(["-i", &iface, "set", "preassoc_mac_addr", "0"])
                 .output();
         }
         Ok(())
@@ -671,7 +687,7 @@ pub mod live {
         // Also query live RSSI & TX counters via direct nl80211 NL80211_CMD_GET_STATION dump
         if let Ok(family_id) = resolve_nl80211_family_id() {
             let mut attrs = Vec::new();
-            push_nla(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_le_bytes());
+            push_nla(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_ne_bytes());
             let req = build_genl_message(
                 family_id,
                 NLM_F_REQUEST | NLM_F_DUMP,

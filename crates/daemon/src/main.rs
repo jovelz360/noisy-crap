@@ -27,8 +27,21 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
         .map(|pair| pair[1].clone())
 }
 
-#[tokio::main]
-async fn main() {
+#[cfg(target_os = "windows")]
+fn enable_per_monitor_dpi_v2() {
+    use windows_sys::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    // SAFETY: Process-wide DPI initialization invoked before any window/overlay threads exist.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+fn main() {
+    #[cfg(target_os = "windows")]
+    enable_per_monitor_dpi_v2();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -58,9 +71,24 @@ async fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(ConfigStore::default_path);
 
-    let backend = build_platform_backend();
     let store = ConfigStore::new(config_path.clone());
+    // Set environment variable while single-threaded before launching the Tokio worker pool.
     std::env::set_var("NOISY_CRAP_WG_KEY_PATH", store.wireguard_key_path());
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("failed to construct Tokio runtime");
+    rt.block_on(async_main(args, endpoint, config_path, store));
+}
+
+async fn async_main(
+    args: Vec<String>,
+    endpoint: String,
+    config_path: PathBuf,
+    store: ConfigStore,
+) {
+    let backend = build_platform_backend();
 
     if args.iter().any(|a| a == "--check-config") {
         let controller = DaemonController::new(backend, store);

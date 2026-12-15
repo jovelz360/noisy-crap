@@ -86,8 +86,7 @@ impl EmShield for LinuxEmShield {
 
     async fn set_active(&self, active: bool) -> PlatformResult<()> {
         let (config, target) = {
-            let mut guard = self.state.lock().unwrap();
-            guard.active = active;
+            let guard = self.state.lock().unwrap();
             (guard.config.clone(), guard.target)
         };
 
@@ -107,6 +106,7 @@ impl EmShield for LinuxEmShield {
             overlay.set_active(false);
         }
 
+        self.state.lock().unwrap().active = active;
         self.sync_bus_masking(active, &config);
         info!(
             active,

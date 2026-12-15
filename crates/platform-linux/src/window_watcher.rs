@@ -1,4 +1,3 @@
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -70,15 +69,22 @@ pub fn parse_hyprland_active_window_json(raw: &str) -> Option<ActiveWindowInfo> 
     let pid = obj.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let class_name = obj
         .get("class")
-        .or_else(|| obj.get("initialClass"))
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            obj.get("initialClass")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
         .unwrap_or("")
-        .trim()
         .to_string();
     let title = obj
         .get("title")
-        .or_else(|| obj.get("initialTitle"))
         .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| obj.get("initialTitle").and_then(|v| v.as_str()))
         .unwrap_or("")
         .to_string();
 
@@ -167,6 +173,11 @@ fn find_focused_sway_node(node: &serde_json::Value) -> Option<&serde_json::Value
 pub fn parse_sway_tree_focused_window_json(raw: &str) -> Option<ActiveWindowInfo> {
     let root: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
     let focused = find_focused_sway_node(&root)?;
+
+    let node_type = focused.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if !node_type.is_empty() && node_type != "con" && node_type != "floating_con" {
+        return None;
+    }
 
     let pid = focused.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
     let title = focused
@@ -343,7 +354,8 @@ pub fn parse_xwininfo_geometry(xwininfo_output: &str) -> WindowRect {
 /// Linux Release 2 Active Window Watcher (Hyprland IPC, Sway/i3 IPC, Wayland, X11 `_NET_ACTIVE_WINDOW`).
 pub struct LinuxWindowWatcher {
     tx: watch::Sender<Option<ActiveWindowInfo>>,
-    stop_flag: Arc<AtomicBool>,
+    stop_ctrl: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LinuxWindowWatcher {
@@ -351,19 +363,33 @@ impl LinuxWindowWatcher {
     pub fn new() -> Self {
         let initial = query_foreground_window_live();
         let (tx, _rx) = watch::channel(initial);
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_ctrl = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let mut worker = None;
 
         if detect_current_display_server() != DisplayServer::Headless {
             let tx_bg = tx.clone();
-            let stop_bg = Arc::clone(&stop_flag);
-            std::thread::Builder::new()
+            let stop_bg = Arc::clone(&stop_ctrl);
+            worker = std::thread::Builder::new()
                 .name("linux-window-watcher".to_string())
                 .spawn(move || {
-                    while !stop_bg.load(Ordering::Relaxed) {
-                        std::thread::sleep(Duration::from_millis(250));
-                        if stop_bg.load(Ordering::Relaxed) {
+                    let (lock, cv) = &*stop_bg;
+                    loop {
+                        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+                        let mut guard = lock.lock().unwrap();
+                        while !*guard {
+                            let now = std::time::Instant::now();
+                            if now >= deadline {
+                                break;
+                            }
+                            let (next_g, _) = cv
+                                .wait_timeout(guard, deadline.saturating_duration_since(now))
+                                .unwrap();
+                            guard = next_g;
+                        }
+                        if *guard {
                             break;
                         }
+                        drop(guard);
                         let next = query_foreground_window_live();
                         if *tx_bg.borrow() != next {
                             tx_bg.send_replace(next);
@@ -373,7 +399,11 @@ impl LinuxWindowWatcher {
                 .ok();
         }
 
-        Self { tx, stop_flag }
+        Self {
+            tx,
+            stop_ctrl,
+            worker,
+        }
     }
 
     /// Construct a watcher without spawning a background polling thread (for unit tests).
@@ -381,7 +411,8 @@ impl LinuxWindowWatcher {
         let (tx, _rx) = watch::channel(None);
         Self {
             tx,
-            stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_ctrl: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+            worker: None,
         }
     }
 }
@@ -394,26 +425,22 @@ impl Default for LinuxWindowWatcher {
 
 impl Drop for LinuxWindowWatcher {
     fn drop(&mut self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        {
+            let (lock, cv) = &*self.stop_ctrl;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 #[async_trait]
 impl WindowWatcher for LinuxWindowWatcher {
     async fn active_window(&self) -> PlatformResult<Option<ActiveWindowInfo>> {
-        #[cfg(target_os = "linux")]
-        {
-            let current = query_foreground_window_live();
-            if *self.tx.borrow() != current {
-                self.tx.send_replace(current.clone());
-            }
-            return Ok(current);
-        }
-
-        #[cfg(not(target_os = "linux"))]
-        {
-            Ok(self.tx.borrow().clone())
-        }
+        // Non-blocking snapshot from the dedicated 250ms watcher thread; never blocks Tokio workers.
+        Ok(self.tx.borrow().clone())
     }
 
     async fn subscribe(&self) -> PlatformResult<watch::Receiver<Option<ActiveWindowInfo>>> {
@@ -559,6 +586,9 @@ fn query_x11_window() -> Option<ActiveWindowInfo> {
         ])
         .output()
         .ok()?;
+    if !props_out.status.success() {
+        return None;
+    }
     let props = parse_x11_window_props(&String::from_utf8_lossy(&props_out.stdout));
 
     let rect = Command::new("xwininfo")

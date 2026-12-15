@@ -2,10 +2,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use noisy_crap_core::{PlatformError, PlatformResult};
@@ -87,6 +89,7 @@ pub struct VpsChaffTunnel {
     inbound_rx: Option<mpsc::Receiver<Vec<u8>>>,
     shutdown_tx: watch::Sender<bool>,
     metrics: Arc<VpsTunnelMetrics>,
+    tun_rx_handle: Option<JoinHandle<()>>,
 }
 
 impl VpsChaffTunnel {
@@ -154,7 +157,7 @@ impl VpsChaffTunnel {
             None
         };
 
-        if let Some(session) = wintun_session.as_ref() {
+        let tun_rx_handle = if let Some(session) = wintun_session.as_ref() {
             let sess_rx = Arc::clone(session);
             let tx_out = outbound_tx.clone();
             let sd_tun = shutdown_rx.clone();
@@ -171,8 +174,10 @@ impl VpsChaffTunnel {
                         }
                     }
                 })
-                .ok();
-        }
+                .ok()
+        } else {
+            None
+        };
 
         let metrics_bg = Arc::clone(&metrics);
         let wintun_tx = wintun_session;
@@ -195,6 +200,7 @@ impl VpsChaffTunnel {
             inbound_rx: Some(inbound_rx),
             shutdown_tx,
             metrics,
+            tun_rx_handle,
         })
     }
 
@@ -223,6 +229,9 @@ impl VpsChaffTunnel {
 impl Drop for VpsChaffTunnel {
     fn drop(&mut self) {
         self.stop();
+        if let Some(handle) = self.tun_rx_handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -251,9 +260,11 @@ async fn tunnel_event_loop(
     }
 
     let min_bucket = *buckets.iter().min().unwrap_or(&512);
-    let max_bucket = *buckets.iter().max().unwrap_or(&1400);
+    let max_bucket = *buckets.iter().max().unwrap_or(&1360);
     let chaff_bytes_per_sec = ((bandwidth_cap_kbps.max(16) as f64) * 1000.0 / 8.0).max(2048.0);
-    let chaff_interval_ms = ((min_bucket as f64 / chaff_bytes_per_sec) * 1000.0).clamp(15.0, 1000.0) as u64;
+    let avg_chaff_wire_bytes = 0.75 * (min_bucket as f64) + 0.25 * (max_bucket as f64) + 60.0;
+    let chaff_interval_ms =
+        ((avg_chaff_wire_bytes / chaff_bytes_per_sec) * 1000.0).clamp(15.0, 1000.0) as u64;
 
     let mut timer_tick = tokio::time::interval(Duration::from_millis(100));
     let mut chaff_tick = tokio::time::interval(Duration::from_millis(chaff_interval_ms));
@@ -266,6 +277,7 @@ async fn tunnel_event_loop(
     let mut chaff_bytes_window: u64 = 0;
     let mut window_start = Instant::now();
     let mut last_real_sent = Instant::now();
+    let mut last_rehandshake: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -337,6 +349,17 @@ async fn tunnel_event_loop(
                 match tunnel.update_timers(&mut wg_dst) {
                     TunnResult::WriteToNetwork(pkt) => {
                         let _ = udp.send(pkt).await;
+                    }
+                    TunnResult::Err(WireGuardError::ConnectionExpired) => {
+                        metrics.tunnel_connected.store(false, Ordering::Relaxed);
+                        if last_rehandshake.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
+                            last_rehandshake = Some(Instant::now());
+                            if let TunnResult::WriteToNetwork(init_pkt) =
+                                tunnel.format_handshake_initiation(&mut wg_dst, true)
+                            {
+                                let _ = udp.send(init_pkt).await;
+                            }
+                        }
                     }
                     TunnResult::Err(err) => {
                         debug!(?err, "boringtun update_timers event");

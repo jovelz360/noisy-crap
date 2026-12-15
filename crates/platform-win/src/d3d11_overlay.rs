@@ -313,8 +313,8 @@ fn render_thread_main(
         CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, PeekMessageW,
         RegisterClassExW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
         DispatchMessageW, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
-        SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SW_HIDE,
+        SW_SHOWNOACTIVATE, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
 
@@ -327,14 +327,20 @@ fn render_thread_main(
         DefWindowProcW(hwnd, msg, wparam, lparam)
     }
 
-    fn resolve_rect(target: OverlayTarget) -> WindowRect {
+    fn resolve_rect(target: OverlayTarget) -> Option<WindowRect> {
         match target {
-            OverlayTarget::Window { rect, .. } => WindowRect {
-                x: rect.x,
-                y: rect.y,
-                width: rect.width.max(64),
-                height: rect.height.max(64),
-            },
+            OverlayTarget::Window { rect, .. } => {
+                if rect.width == 0 || rect.height == 0 {
+                    None
+                } else {
+                    Some(WindowRect {
+                        x: rect.x,
+                        y: rect.y,
+                        width: rect.width.max(16),
+                        height: rect.height.max(16),
+                    })
+                }
+            }
             OverlayTarget::FullDisplay => {
                 // SAFETY: GetSystemMetrics queries virtual desktop dimensions cleanly.
                 unsafe {
@@ -342,12 +348,12 @@ fn render_thread_main(
                     let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
                     let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(64) as u32;
                     let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(64) as u32;
-                    WindowRect {
+                    Some(WindowRect {
                         x,
                         y,
                         width: w,
                         height: h,
-                    }
+                    })
                 }
             }
         }
@@ -404,7 +410,12 @@ fn render_thread_main(
         };
         let _ = RegisterClassExW(&wc);
 
-        let initial_rect = resolve_rect(OverlayTarget::FullDisplay);
+        let initial_rect = resolve_rect(OverlayTarget::FullDisplay).unwrap_or(WindowRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        });
         let ex_style = WS_EX_LAYERED
             | WS_EX_TRANSPARENT
             | WS_EX_TOPMOST
@@ -546,16 +557,14 @@ fn render_thread_main(
     let mut fps_frames: u32 = 0;
 
     loop {
+        let mut hide_needed = false;
         let (active, config, target, dirty_rect, shutdown) = {
             let (lock, cv) = &*shared;
             let mut guard = lock.lock().unwrap();
             while !guard.active && !guard.shutdown {
                 if window_visible {
-                    // SAFETY: `pipe.hwnd` is owned by this thread.
-                    unsafe {
-                        let _ = ShowWindow(pipe.hwnd, SW_HIDE);
-                    }
-                    window_visible = false;
+                    hide_needed = true;
+                    break;
                 }
                 guard = cv.wait(guard).unwrap();
             }
@@ -573,6 +582,15 @@ fn render_thread_main(
             )
         };
 
+        if hide_needed {
+            // SAFETY: `pipe.hwnd` is owned by this thread; call `ShowWindow` outside the shared mutex.
+            unsafe {
+                let _ = ShowWindow(pipe.hwnd, SW_HIDE);
+            }
+            window_visible = false;
+            continue;
+        }
+
         if shutdown || !active {
             continue;
         }
@@ -586,38 +604,61 @@ fn render_thread_main(
             }
 
             if dirty_rect {
-                let next_rect = resolve_rect(target);
-                if next_rect != pipe.rect {
-                    let size_changed = next_rect.width != pipe.rect.width
-                        || next_rect.height != pipe.rect.height;
-                    let _ = SetWindowPos(
-                        pipe.hwnd,
-                        Some(HWND_TOPMOST),
-                        next_rect.x,
-                        next_rect.y,
-                        next_rect.width as i32,
-                        next_rect.height as i32,
-                        SWP_NOACTIVATE | SWP_NOZORDER,
-                    );
-                    if size_changed {
-                        pipe.context.OMSetRenderTargets(None, None);
-                        pipe.rtv = None;
-                        if pipe
-                            .swap_chain
-                            .ResizeBuffers(
-                                0,
-                                next_rect.width,
-                                next_rect.height,
-                                DXGI_FORMAT_UNKNOWN,
-                                DXGI_SWAP_CHAIN_FLAG(0),
-                            )
-                            .is_ok()
-                        {
-                            pipe.rtv = create_rtv(&pipe.device, &pipe.swap_chain).ok();
+                match resolve_rect(target) {
+                    None => {
+                        if window_visible {
+                            let _ = ShowWindow(pipe.hwnd, SW_HIDE);
+                            window_visible = false;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                        continue;
+                    }
+                    Some(next_rect) if next_rect != pipe.rect => {
+                        let size_changed = next_rect.width != pipe.rect.width
+                            || next_rect.height != pipe.rect.height;
+                        let _ = SetWindowPos(
+                            pipe.hwnd,
+                            Some(HWND_TOPMOST),
+                            next_rect.x,
+                            next_rect.y,
+                            next_rect.width as i32,
+                            next_rect.height as i32,
+                            SWP_NOACTIVATE,
+                        );
+                        if size_changed {
+                            pipe.context.OMSetRenderTargets(None, None);
+                            pipe.rtv = None;
+                            if pipe
+                                .swap_chain
+                                .ResizeBuffers(
+                                    0,
+                                    next_rect.width,
+                                    next_rect.height,
+                                    DXGI_FORMAT_UNKNOWN,
+                                    DXGI_SWAP_CHAIN_FLAG(0),
+                                )
+                                .is_ok()
+                            {
+                                if let Ok(new_rtv) = create_rtv(&pipe.device, &pipe.swap_chain) {
+                                    pipe.rtv = Some(new_rtv);
+                                    pipe.rect = next_rect;
+                                } else {
+                                    shared.0.lock().unwrap().dirty_rect = true;
+                                }
+                            } else {
+                                shared.0.lock().unwrap().dirty_rect = true;
+                            }
+                        } else {
+                            pipe.rect = next_rect;
                         }
                     }
-                    pipe.rect = next_rect;
+                    _ => {}
                 }
+            }
+
+            if pipe.rtv.is_none() {
+                std::thread::sleep(Duration::from_millis(25));
+                continue;
             }
 
             if !window_visible {
@@ -666,7 +707,20 @@ fn render_thread_main(
                 pipe.context.Draw(3, 0);
             }
 
-            let _ = pipe.swap_chain.Present(1, DXGI_PRESENT(0));
+            let present_hr = pipe.swap_chain.Present(1, DXGI_PRESENT(0));
+            const DXGI_STATUS_OCCLUDED_HR: i32 = 0x087A_0001u32 as i32;
+            const DXGI_ERROR_DEVICE_REMOVED_HR: i32 = 0x887A_0005u32 as i32;
+            const DXGI_ERROR_DEVICE_RESET_HR: i32 = 0x887A_0007u32 as i32;
+            if present_hr.0 == DXGI_STATUS_OCCLUDED_HR {
+                // Sleep cleanly when screen is locked (Win+L) or UAC/RDP occludes DWM so we never busy-spin.
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            if present_hr.0 == DXGI_ERROR_DEVICE_REMOVED_HR
+                || present_hr.0 == DXGI_ERROR_DEVICE_RESET_HR
+            {
+                break;
+            }
             fps_frames += 1;
             let elapsed = fps_window_start.elapsed();
             if elapsed >= Duration::from_millis(250) {

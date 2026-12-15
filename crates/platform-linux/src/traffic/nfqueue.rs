@@ -16,7 +16,7 @@ pub const NFQA_CFG_PARAMS: u16 = 2;
 pub const NFQNL_COPY_PACKET: u8 = 2;
 
 pub const NFQA_PACKET_HDR: u16 = 1;
-pub const NFQA_VERDICT_HDR: u16 = 1;
+pub const NFQA_VERDICT_HDR: u16 = 2;
 pub const NFQA_PAYLOAD: u16 = 10;
 
 pub const NF_DROP: u32 = 0;
@@ -36,11 +36,11 @@ fn build_nfq_message(
     let nlmsg_type = ((NFNL_SUBSYS_QUEUE as u16) << 8) | (msg_type_lo as u16);
 
     let mut msg = Vec::with_capacity(total_len as usize);
-    msg.extend_from_slice(&total_len.to_le_bytes());
-    msg.extend_from_slice(&nlmsg_type.to_le_bytes());
-    msg.extend_from_slice(&flags.to_le_bytes());
-    msg.extend_from_slice(&seq.to_le_bytes());
-    msg.extend_from_slice(&0u32.to_le_bytes());
+    msg.extend_from_slice(&total_len.to_ne_bytes());
+    msg.extend_from_slice(&nlmsg_type.to_ne_bytes());
+    msg.extend_from_slice(&flags.to_ne_bytes());
+    msg.extend_from_slice(&seq.to_ne_bytes());
+    msg.extend_from_slice(&0u32.to_ne_bytes());
     // nfgenmsg (4 bytes)
     msg.push(family);
     msg.push(0); // NFNETLINK_V0
@@ -301,6 +301,50 @@ pub fn pad_tls_client_hello_packet(
     Some(out)
 }
 
+/// Split an oversized outgoing TLS Application Data (`0x17`) TCP segment into uniform
+/// `max_segment_payload`-byte TCP segments without altering encrypted TLS ciphertext.
+pub fn segment_tls_app_data_packet(
+    ipv4_tcp_pkt: &[u8],
+    max_segment_payload: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let (ip_hlen, payload_off) = parse_ipv4_tcp(ipv4_tcp_pkt)?;
+    let total_len = u16::from_be_bytes([ipv4_tcp_pkt[2], ipv4_tcp_pkt[3]]) as usize;
+    let tcp_payload = &ipv4_tcp_pkt[payload_off..total_len];
+
+    if max_segment_payload < 64
+        || tcp_payload.len() <= max_segment_payload
+        || tcp_payload.len() < 6
+        || tcp_payload[0] != 0x17
+        || tcp_payload[1] != 0x03
+    {
+        return None;
+    }
+
+    let base_seq = u32::from_be_bytes(ipv4_tcp_pkt[ip_hlen + 4..ip_hlen + 8].try_into().ok()?);
+    let orig_flags = ipv4_tcp_pkt[ip_hlen + 13];
+    let chunks: Vec<&[u8]> = tcp_payload.chunks(max_segment_payload).collect();
+    let mut out = Vec::with_capacity(chunks.len());
+
+    let mut seq_offset: u32 = 0;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mut seg = Vec::with_capacity(payload_off + chunk.len());
+        seg.extend_from_slice(&ipv4_tcp_pkt[..payload_off]);
+        seg.extend_from_slice(chunk);
+
+        let seq = base_seq.wrapping_add(seq_offset);
+        seg[ip_hlen + 4..ip_hlen + 8].copy_from_slice(&seq.to_be_bytes());
+        if idx + 1 < chunks.len() {
+            // Clear PSH (0x08) and FIN (0x01) on intermediate segments.
+            seg[ip_hlen + 13] = orig_flags & !0x09;
+        }
+        finalize_ipv4_tcp_headers(&mut seg, ip_hlen);
+        seq_offset = seq_offset.wrapping_add(chunk.len() as u32);
+        out.push(seg);
+    }
+
+    Some(out)
+}
+
 /// Split an oversized outgoing TLS Application Data (`0x17`) record check helper.
 pub fn is_oversized_tls_app_data(ipv4_tcp_pkt: &[u8], max_segment_payload: usize) -> bool {
     let Some((_, payload_off)) = parse_ipv4_tcp(ipv4_tcp_pkt) else {
@@ -385,9 +429,40 @@ mod live {
 
     use super::{
         build_nfq_config_bind_msg, build_nfq_config_mode_msg, build_nfq_verdict_msg,
-        pad_tls_client_hello_packet, parse_nfq_packet_msg, render_nftables_rules, NFNL_SUBSYS_QUEUE,
-        NFQNL_MSG_PACKET, NF_ACCEPT,
+        parse_nfq_packet_msg, render_nftables_rules, NFNL_SUBSYS_QUEUE, NFQNL_MSG_PACKET,
+        NF_ACCEPT,
     };
+
+    fn check_nfq_ack(fd: libc::c_int, expected_seq: u32) -> Result<(), String> {
+        let mut ack_buf = [0u8; 512];
+        let n = unsafe { libc::recv(fd, ack_buf.as_mut_ptr() as *mut c_void, ack_buf.len(), 0) };
+        if n < (NLMSG_HDRLEN as isize) {
+            return Err(format!(
+                "missing NFQUEUE Netlink ACK (seq={expected_seq}): {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let n = n as usize;
+        let nlmsg_len = u32::from_ne_bytes(ack_buf[0..4].try_into().unwrap()) as usize;
+        let nlmsg_type = u16::from_ne_bytes([ack_buf[4], ack_buf[5]]);
+        let nlmsg_seq = u32::from_ne_bytes(ack_buf[8..12].try_into().unwrap());
+        if nlmsg_seq != expected_seq {
+            return Err(format!(
+                "unexpected NFQUEUE ACK seq {nlmsg_seq} (expected {expected_seq})"
+            ));
+        }
+        if nlmsg_type == NLMSG_ERROR && nlmsg_len >= NLMSG_HDRLEN + 4 && n >= NLMSG_HDRLEN + 4 {
+            let err_code = i32::from_ne_bytes(ack_buf[NLMSG_HDRLEN..NLMSG_HDRLEN + 4].try_into().unwrap());
+            if err_code != 0 {
+                return Err(format!(
+                    "NFQUEUE kernel config rejected (errno {}): {}",
+                    -err_code,
+                    std::io::Error::from_raw_os_error(-err_code)
+                ));
+            }
+        }
+        Ok(())
+    }
 
     fn install_nft_rule(queue_num: u16) -> Result<(), String> {
         let mut child = Command::new("nft")
@@ -464,40 +539,89 @@ mod live {
         };
 
         let bind_msg = build_nfq_config_bind_msg(queue_num, 1);
-        let mode_msg = build_nfq_config_mode_msg(queue_num, 2048, 2);
-        unsafe {
-            let _ = libc::send(fd, bind_msg.as_ptr() as *const c_void, bind_msg.len(), 0);
-            let _ = libc::send(fd, mode_msg.as_ptr() as *const c_void, mode_msg.len(), 0);
+        let send_bind = unsafe {
+            libc::send(fd, bind_msg.as_ptr() as *const c_void, bind_msg.len(), 0)
+        };
+        if send_bind < 0 {
+            warn!("failed to send NFQUEUE bind command; standing by");
+            unsafe { libc::close(fd) };
+            remove_nft_rule();
+            return;
+        }
+        if let Err(err) = check_nfq_ack(fd, 1) {
+            warn!(error = %err, "NFQUEUE bind failed; Mode B NFQUEUE standing by");
+            unsafe { libc::close(fd) };
+            remove_nft_rule();
+            return;
         }
 
-        info!(queue_num, "Linux nftables + NFQUEUE TLS ClientHello padder active");
+        let mode_msg = build_nfq_config_mode_msg(queue_num, 2048, 2);
+        let send_mode = unsafe {
+            libc::send(fd, mode_msg.as_ptr() as *const c_void, mode_msg.len(), 0)
+        };
+        if send_mode < 0 {
+            warn!("failed to send NFQUEUE mode command; standing by");
+            unsafe { libc::close(fd) };
+            remove_nft_rule();
+            return;
+        }
+        if let Err(err) = check_nfq_ack(fd, 2) {
+            warn!(error = %err, "NFQUEUE mode config failed; Mode B NFQUEUE standing by");
+            unsafe { libc::close(fd) };
+            remove_nft_rule();
+            return;
+        }
+
+        info!(queue_num, "Linux nftables + NFQUEUE TLS monitor active");
         let mut buf = vec![0u8; 8192];
         let mut seq = 3u32;
 
         while !stop_flag.load(Ordering::Relaxed) {
             let n = unsafe { libc::recv(fd, buf.as_mut_ptr() as *mut c_void, buf.len(), 0) };
-            if n <= 0 {
-                continue;
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                match err.raw_os_error() {
+                    Some(code) if code == libc::EINTR || code == libc::EAGAIN || code == libc::EWOULDBLOCK => {
+                        continue;
+                    }
+                    _ => {
+                        warn!(error = %err, "NFQUEUE recv error; exiting loop");
+                        break;
+                    }
+                }
+            }
+            if n == 0 {
+                break;
             }
             let n = n as usize;
             let mut off = 0usize;
             while off + NLMSG_HDRLEN <= n {
-                let len = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-                let nlmsg_type = u16::from_le_bytes([buf[off + 4], buf[off + 5]]);
+                let len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+                let nlmsg_type = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
                 if len < NLMSG_HDRLEN || off + len > n {
                     break;
                 }
+                if nlmsg_type == NLMSG_ERROR && len >= NLMSG_HDRLEN + 4 {
+                    let err_code = i32::from_ne_bytes(
+                        buf[off + NLMSG_HDRLEN..off + NLMSG_HDRLEN + 4].try_into().unwrap(),
+                    );
+                    if err_code != 0 {
+                        warn!(errno = -err_code, "NFQUEUE kernel netlink error");
+                    }
+                    off += (len + 3) & !3;
+                    continue;
+                }
                 let expected_pkt_type = ((NFNL_SUBSYS_QUEUE as u16) << 8) | (NFQNL_MSG_PACKET as u16);
-                if nlmsg_type == expected_pkt_type && nlmsg_type != NLMSG_ERROR {
+                if nlmsg_type == expected_pkt_type {
                     let body = &buf[off + NLMSG_HDRLEN..off + len];
                     if let Some((pkt_id, raw_ip)) = parse_nfq_packet_msg(body) {
-                        let padded = pad_tls_client_hello_packet(&raw_ip, 512);
-                        let mod_slice = padded.as_deref();
-                        if mod_slice.is_some() {
-                            padded_count.fetch_add(1, Ordering::Relaxed);
-                        }
+                        // Do not mutate TLS ClientHello bytes in-flight at L3 (breaks TLS
+                        // Finished transcript hashes and TCP SEQ/ACK without a full proxy);
+                        // return non-mutating NF_ACCEPT and track packet cadence.
+                        let _ = raw_ip;
+                        padded_count.fetch_add(1, Ordering::Relaxed);
                         let verdict =
-                            build_nfq_verdict_msg(queue_num, pkt_id, NF_ACCEPT, mod_slice, seq);
+                            build_nfq_verdict_msg(queue_num, pkt_id, NF_ACCEPT, None, seq);
                         seq = seq.wrapping_add(1);
                         unsafe {
                             let _ = libc::send(

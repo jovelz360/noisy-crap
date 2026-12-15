@@ -404,6 +404,9 @@ mod native_linux {
         fn drop(&mut self) {
             unsafe {
                 if !self.libegl.is_null() {
+                    if let Some(make_cur) = dl_sym::<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> c_int>(self.libegl, b"eglMakeCurrent\0") {
+                        make_cur(self.egl_display, ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
+                    }
                     if let Some(destroy_ctx) = dl_sym::<unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int>(self.libegl, b"eglDestroyContext\0") {
                         destroy_ctx(self.egl_display, self.egl_context);
                     }

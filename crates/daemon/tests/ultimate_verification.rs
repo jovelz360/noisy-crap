@@ -332,7 +332,7 @@ mod ultimate_ipc_runner {
         );
 
         let dummy_priv = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-        let dummy_pub = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=";
+        let dummy_pub = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
         let valid_conf = format!(
             "[Interface]\nPrivateKey = {dummy_priv}\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = {dummy_pub}\nEndpoint = 203.0.113.10:51820\n"
         );

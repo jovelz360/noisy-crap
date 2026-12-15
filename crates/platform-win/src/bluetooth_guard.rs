@@ -13,6 +13,7 @@ struct State {
     config: BluetoothConfig,
     asleep: bool,
     pairing_expires_at: Option<Instant>,
+    pairing_gen: u64,
     last_activity: Instant,
     hardware_mutations_enabled: bool,
 }
@@ -23,6 +24,7 @@ impl Default for State {
             config: BluetoothConfig::default(),
             asleep: false,
             pairing_expires_at: None,
+            pairing_gen: 0,
             last_activity: Instant::now(),
             hardware_mutations_enabled: true,
         }
@@ -33,12 +35,14 @@ impl Default for State {
 /// and `BTHPORT` registry KNOB key-entropy hardening.
 pub struct WinBluetoothGuard {
     state: Arc<Mutex<State>>,
+    hw_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl WinBluetoothGuard {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(State::default())),
+            hw_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -50,6 +54,7 @@ impl WinBluetoothGuard {
                 hardware_mutations_enabled: false,
                 ..State::default()
             })),
+            hw_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -72,14 +77,13 @@ pub struct BtHardwareSnapshot {
 #[async_trait]
 impl BluetoothGuard for WinBluetoothGuard {
     async fn apply_policy(&self, config: BluetoothConfig) -> PlatformResult<()> {
+        let _hw_guard = self.hw_lock.lock().await;
         let (should_cloak, enforce_le, hardware_mutations) = {
             let mut guard = self.state.lock().unwrap();
             debug!(?config, "WinBluetoothGuard::apply_policy");
-            let now = Instant::now();
-            if guard.pairing_expires_at.is_some_and(|exp| exp <= now) {
-                guard.pairing_expires_at = None;
-            }
-            let pairing_active = guard.pairing_expires_at.is_some();
+            let pairing_active = guard
+                .pairing_expires_at
+                .is_some_and(|exp| exp > Instant::now());
             guard.config = config.clone();
             (
                 config.auto_cloak && !pairing_active && !guard.asleep,
@@ -102,16 +106,8 @@ impl BluetoothGuard for WinBluetoothGuard {
 
     async fn allow_temporary_pairing(&self, duration_secs: u64) -> PlatformResult<()> {
         let clamped = duration_secs.clamp(5, 600);
-        let expires_at = Instant::now() + Duration::from_secs(clamped);
-
-        let hardware_mutations = {
-            let mut guard = self.state.lock().unwrap();
-            debug!(duration_secs = clamped, "WinBluetoothGuard::allow_temporary_pairing");
-            guard.asleep = false;
-            guard.pairing_expires_at = Some(expires_at);
-            guard.last_activity = Instant::now();
-            guard.hardware_mutations_enabled
-        };
+        let hardware_mutations = self.state.lock().unwrap().hardware_mutations_enabled;
+        let _hw_guard = self.hw_lock.lock().await;
 
         if hardware_mutations {
             let _ = tokio::task::spawn_blocking(move || {
@@ -121,18 +117,33 @@ impl BluetoothGuard for WinBluetoothGuard {
             .await;
         }
 
-        // Automatically re-cloak when the pairing window expires.
+        let expires_at = Instant::now() + Duration::from_secs(clamped);
+        let my_gen = {
+            let mut guard = self.state.lock().unwrap();
+            debug!(duration_secs = clamped, "WinBluetoothGuard::allow_temporary_pairing");
+            guard.asleep = false;
+            guard.pairing_gen = guard.pairing_gen.wrapping_add(1);
+            guard.pairing_expires_at = Some(expires_at);
+            guard.last_activity = Instant::now();
+            guard.pairing_gen
+        };
+
+        // Automatically re-cloak when the pairing window expires (serialized & generation-guarded).
         let state_bg = Arc::clone(&self.state);
+        let hw_bg = Arc::clone(&self.hw_lock);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(clamped)).await;
+            tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at)).await;
+            let _hw_guard = hw_bg.lock().await;
             let (recloak, hw) = {
                 let mut guard = state_bg.lock().unwrap();
-                match guard.pairing_expires_at {
-                    Some(exp) if exp <= Instant::now() => {
-                        guard.pairing_expires_at = None;
-                        (guard.config.auto_cloak && !guard.asleep, guard.hardware_mutations_enabled)
-                    }
-                    _ => (false, false),
+                if guard.pairing_gen != my_gen {
+                    (false, false)
+                } else {
+                    guard.pairing_expires_at = None;
+                    (
+                        guard.config.auto_cloak && !guard.asleep,
+                        guard.hardware_mutations_enabled,
+                    )
                 }
             };
             if recloak && hw {
@@ -148,15 +159,10 @@ impl BluetoothGuard for WinBluetoothGuard {
     }
 
     async fn set_radio_sleep(&self, asleep: bool) -> PlatformResult<()> {
+        let _hw_guard = self.hw_lock.lock().await;
         let (hardware_mutations, recloak_on_wake) = {
-            let mut guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap();
             debug!(asleep, "WinBluetoothGuard::set_radio_sleep");
-            guard.asleep = asleep;
-            if asleep {
-                guard.pairing_expires_at = None;
-            } else {
-                guard.last_activity = Instant::now();
-            }
             (
                 guard.hardware_mutations_enabled,
                 !asleep && guard.config.auto_cloak,
@@ -174,6 +180,15 @@ impl BluetoothGuard for WinBluetoothGuard {
             .await
             .map_err(|e| PlatformError::Internal(format!("BT radio sleep join error: {e}")))??;
         }
+
+        let mut guard = self.state.lock().unwrap();
+        guard.asleep = asleep;
+        if asleep {
+            guard.pairing_gen = guard.pairing_gen.wrapping_add(1);
+            guard.pairing_expires_at = None;
+        } else {
+            guard.last_activity = Instant::now();
+        }
         Ok(())
     }
 
@@ -184,21 +199,19 @@ impl BluetoothGuard for WinBluetoothGuard {
 
         let mut guard = self.state.lock().unwrap();
         let now = Instant::now();
-        if let Some(exp) = guard.pairing_expires_at {
-            if exp <= now {
-                guard.pairing_expires_at = None;
-            }
-        }
-
         let pairing_remaining = guard
             .pairing_expires_at
+            .filter(|&exp| exp > now)
             .map(|exp| exp.saturating_duration_since(now).as_secs().max(1));
 
         if hw.active_connections > 0 || pairing_remaining.is_some() {
             guard.last_activity = now;
         }
 
-        let is_asleep = guard.asleep || (hw.radio_present && !hw.radio_on);
+        if hw.radio_present && guard.hardware_mutations_enabled {
+            guard.asleep = !hw.radio_on;
+        }
+        let is_asleep = guard.asleep;
         let radio_state = if !hw.radio_present && guard.hardware_mutations_enabled {
             BluetoothRadioState::Unavailable
         } else if is_asleep {
@@ -404,12 +417,22 @@ fn set_bt_discoverable_connectable(discoverable: bool, connectable: bool) {
     let radios = enumerate_bt_radios();
     for r in &radios {
         // SAFETY: `r.0` is a valid Bluetooth radio handle.
+        // Win32 requires connectable=TRUE before discoverable=TRUE, and discoverable=FALSE before connectable=FALSE.
         unsafe {
-            if !BluetoothEnableDiscovery(Some(r.0), discoverable).as_bool() {
-                warn!(discoverable, "BluetoothEnableDiscovery returned FALSE");
-            }
-            if !BluetoothEnableIncomingConnections(Some(r.0), connectable).as_bool() {
-                warn!(connectable, "BluetoothEnableIncomingConnections returned FALSE");
+            if connectable {
+                if !BluetoothEnableIncomingConnections(Some(r.0), true).as_bool() {
+                    warn!("BluetoothEnableIncomingConnections(true) returned FALSE");
+                }
+                if discoverable && !BluetoothEnableDiscovery(Some(r.0), true).as_bool() {
+                    warn!("BluetoothEnableDiscovery(true) returned FALSE");
+                }
+            } else {
+                if !BluetoothEnableDiscovery(Some(r.0), false).as_bool() {
+                    warn!("BluetoothEnableDiscovery(false) returned FALSE");
+                }
+                if !BluetoothEnableIncomingConnections(Some(r.0), false).as_bool() {
+                    warn!("BluetoothEnableIncomingConnections(false) returned FALSE");
+                }
             }
         }
     }
@@ -495,6 +518,7 @@ fn apply_bt_knob_registry_policy(enforce: bool) {
     let le_sc_only: u32 = if enforce { 1 } else { 0 };
 
     for (name, val) in [
+        ("EnableMinimumEncryptionKeySize", le_sc_only),
         ("MinimumEncryptionKeySize", min_key_bits),
         ("LESecureConnectionsOnly", le_sc_only),
     ] {

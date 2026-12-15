@@ -142,23 +142,27 @@ mod tests {
 
         let medium_payload = vec![0xAB; 700];
         let f_med =
-            encode_real_frame(&medium_payload, &DEFAULT_BUCKETS, &mut rng).expect("1400B bucket");
-        assert_eq!(f_med.len(), 1400);
+            encode_real_frame(&medium_payload, &DEFAULT_BUCKETS, &mut rng).expect("1360B bucket");
+        assert_eq!(f_med.len(), 1360);
         assert_eq!(
             decode_chaff_frame(&f_med).expect("decode medium"),
             DecodedChaffFrame::Real(medium_payload)
         );
 
-        let chaff = encode_chaff_frame(1400, &mut rng).expect("chaff frame");
-        assert_eq!(chaff.len(), 1400);
+        let chaff = encode_chaff_frame(1360, &mut rng).expect("chaff frame");
+        assert_eq!(chaff.len(), 1360);
         assert_eq!(decode_chaff_frame(&chaff).expect("decode chaff"), DecodedChaffFrame::Chaff);
 
-        // Oversized payload
-        let oversized = vec![0x11; 1400];
+        // Oversized payload & oversized bucket rejected cleanly
+        let oversized = vec![0x11; 1360];
         assert!(matches!(
             encode_real_frame(&oversized, &DEFAULT_BUCKETS, &mut rng),
             Err(ChaffError::PayloadTooLarge { .. })
         ));
+        assert_eq!(
+            encode_chaff_frame(MAX_BUCKET_BYTES + 1, &mut rng),
+            Err(ChaffError::BucketTooLarge(MAX_BUCKET_BYTES + 1))
+        );
 
         // Corrupt header
         let mut corrupt = chaff.clone();
@@ -186,10 +190,35 @@ mod tests {
         let unwrapped = unwrap_chaff_from_ipv4_udp(&pkt).expect("unwrap valid UDP");
         assert_eq!(unwrapped, frame.as_slice());
 
-        // Non-UDP packet rejected
+        // Non-UDP packet, non-chaff UDP dst port, fragmented IPv4, & short buffer rejected
         let mut tcp_pkt = pkt.clone();
         tcp_pkt[9] = 6;
         assert!(unwrap_chaff_from_ipv4_udp(&tcp_pkt).is_none());
+        let mut other_udp = pkt.clone();
+        other_udp[22..24].copy_from_slice(&443u16.to_be_bytes());
+        assert!(unwrap_chaff_from_ipv4_udp(&other_udp).is_none());
+        let mut frag_udp = pkt.clone();
+        frag_udp[6..8].copy_from_slice(&0x2001u16.to_be_bytes());
+        assert!(unwrap_chaff_from_ipv4_udp(&frag_udp).is_none());
         assert!(unwrap_chaff_from_ipv4_udp(&pkt[..10]).is_none());
+    }
+
+    #[test]
+    fn app_config_sanitize_clamps_extreme_values() {
+        let mut cfg = AppConfig::default();
+        cfg.wifi.rssi_floor_dbm = i32::MIN;
+        cfg.em_shield.lsb_dithering_bits = 99;
+        cfg.em_shield.lsb_intensity = f32::NAN;
+        cfg.em_shield.bus_masking_intensity = 99.0;
+        cfg.traffic_morph.bandwidth_cap_kbps = 0;
+        cfg.bluetooth.idle_timeout_secs = 1;
+        cfg.sanitize();
+
+        assert_eq!(cfg.wifi.rssi_floor_dbm, -95);
+        assert_eq!(cfg.em_shield.lsb_dithering_bits, 2);
+        assert!((cfg.em_shield.lsb_intensity - 0.75).abs() < f32::EPSILON);
+        assert!((cfg.em_shield.bus_masking_intensity - 1.0).abs() < f32::EPSILON);
+        assert_eq!(cfg.traffic_morph.bandwidth_cap_kbps, 16);
+        assert_eq!(cfg.bluetooth.idle_timeout_secs, 30);
     }
 }

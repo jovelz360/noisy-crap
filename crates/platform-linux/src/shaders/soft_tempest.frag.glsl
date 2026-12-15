@@ -34,21 +34,23 @@ void main() {
         hash_to_unit(hb)
     );
 
-    // 1. Temporal LSB Dithering: decorrelates pixel-clock LSBs each refresh frame
-    vec3 rgb = dither * u_lsb_amplitude;
-    float alpha = clamp(u_lsb_amplitude, 0.0, 1.0);
+    // 1. Temporal LSB Dithering (directly in premultiplied space so 8-bit RGBA8 backbuffers
+    //    preserve full 1..=2 LSB per-channel randomization without alpha squaring).
+    float lsb_amp = clamp(u_lsb_amplitude, 0.0, 1.0);
+    vec3 dither_premul = dither * lsb_amp;
+    float alpha = lsb_amp;
 
-    // 2. Edge Softening Harmonic Attenuation: subtle spatial phase-damped low-pass
-    //    bounded to <= 0.035 opacity so text stays crisp while attenuating steep
-    //    high-contrast VHF/UHF display-cable harmonics.
+    // 2. Edge Softening Harmonic Attenuation: subtle spatial checkerboard phase (0.70 vs 0.30)
+    //    bounded <= 0.035 opacity so both phases survive 8-bit UNORM quantization.
     if (u_edge_soften > 0.0001) {
-        float spatial_phase = (((px ^ py) & 1u) == 0u) ? 0.55 : 0.45;
+        float spatial_phase = (((px ^ py) & 1u) == 0u) ? 0.70 : 0.30;
         float soften_alpha = clamp(u_edge_soften * 0.035, 0.0, 0.035);
-        vec3 neutral_lpf = vec3(spatial_phase);
-        rgb = mix(rgb, neutral_lpf, 0.5);
-        alpha = max(alpha, soften_alpha);
+        alpha = clamp(max(alpha, soften_alpha), 0.0, 1.0);
+        dither_premul = min(
+            dither_premul + vec3(spatial_phase) * soften_alpha,
+            vec3(alpha)
+        );
     }
 
-    // Premultiplied alpha output for Wayland/X11 compositor blending
-    frag_color = vec4(rgb * alpha, alpha);
+    frag_color = vec4(dither_premul, alpha);
 }

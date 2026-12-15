@@ -14,7 +14,11 @@ pub const FLAG_CHAFF: u8 = 0x02;
 pub const CHAFF_HEADER_LEN: usize = 4;
 
 /// Default fixed packet size buckets (bytes) for Mode A traffic morphing.
-pub const DEFAULT_BUCKETS: [u16; 2] = [512, 1400];
+/// With 28B inner IPv4/UDP + 32B WireGuard + outer IPv4/IPv6 headers, 1360B stays under 1500B Ethernet MTU.
+pub const DEFAULT_BUCKETS: [u16; 2] = [512, 1360];
+
+/// Maximum safe Mode A bucket size (bytes) so `bucket + 28B inner IPv4/UDP <= 1420B` WireGuard MTU.
+pub const MAX_BUCKET_BYTES: u16 = 1392;
 
 /// Inner tunnel UDP port carrying Zero-Silhouette fixed-bucket chaff/real frames.
 pub const CHAFF_INNER_UDP_PORT: u16 = 51821;
@@ -47,8 +51,10 @@ pub fn wrap_chaff_in_ipv4_udp(
     src_port: u16,
     dst_port: u16,
 ) -> Vec<u8> {
-    let udp_len = (8 + frame.len()) as u16;
-    let total_len = (20 + udp_len as usize) as u16;
+    let udp_len = u16::try_from(8usize.saturating_add(frame.len()))
+        .expect("Mode A inner UDP length exceeds 65535");
+    let total_len = u16::try_from(20usize.saturating_add(udp_len as usize))
+        .expect("Mode A inner IPv4 packet length exceeds 65535");
     let mut pkt = vec![0u8; total_len as usize];
 
     // IPv4 header (20 bytes)
@@ -89,8 +95,17 @@ pub fn unwrap_chaff_from_ipv4_udp(ip_pkt: &[u8]) -> Option<&[u8]> {
     if ip_pkt[9] != 17 {
         return None;
     }
+    // Reject fragmented IPv4 packets (MF flag or non-zero fragment offset)
+    let frag_field = u16::from_be_bytes([ip_pkt[6], ip_pkt[7]]);
+    if (frag_field & 0x3FFF) != 0 {
+        return None;
+    }
     let total_len = u16::from_be_bytes([ip_pkt[2], ip_pkt[3]]) as usize;
     if total_len < ihl + 8 || total_len > ip_pkt.len() {
+        return None;
+    }
+    let dst_port = u16::from_be_bytes([ip_pkt[ihl + 2], ip_pkt[ihl + 3]]);
+    if dst_port != CHAFF_INNER_UDP_PORT {
         return None;
     }
     let udp_len = u16::from_be_bytes([ip_pkt[ihl + 4], ip_pkt[ihl + 5]]) as usize;
@@ -106,6 +121,8 @@ pub enum ChaffError {
     EmptyBuckets,
     #[error("bucket size {0} is smaller than {CHAFF_HEADER_LEN}-byte header")]
     BucketTooSmall(u16),
+    #[error("bucket size {0} exceeds max safe MTU bucket ({MAX_BUCKET_BYTES} bytes)")]
+    BucketTooLarge(u16),
     #[error("payload length {payload_len} exceeds largest bucket capacity ({max_capacity})")]
     PayloadTooLarge {
         payload_len: usize,
@@ -140,6 +157,9 @@ pub fn select_bucket(payload_len: usize, buckets: &[u16]) -> Result<u16, ChaffEr
     for &bucket in &sorted {
         if (bucket as usize) < CHAFF_HEADER_LEN {
             return Err(ChaffError::BucketTooSmall(bucket));
+        }
+        if bucket > MAX_BUCKET_BYTES {
+            return Err(ChaffError::BucketTooLarge(bucket));
         }
         if (bucket as usize) >= required {
             return Ok(bucket);
@@ -181,6 +201,9 @@ pub fn encode_real_frame(
 pub fn encode_chaff_frame(bucket_size: u16, rng: &mut impl RngCore) -> Result<Vec<u8>, ChaffError> {
     if (bucket_size as usize) < CHAFF_HEADER_LEN {
         return Err(ChaffError::BucketTooSmall(bucket_size));
+    }
+    if bucket_size > MAX_BUCKET_BYTES {
+        return Err(ChaffError::BucketTooLarge(bucket_size));
     }
     let mut frame = vec![0u8; bucket_size as usize];
     frame[0] = CHAFF_MAGIC;

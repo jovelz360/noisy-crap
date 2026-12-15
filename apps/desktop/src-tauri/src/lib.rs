@@ -7,7 +7,7 @@ use noisy_crap_ipc::{
 use tauri::{
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::TrayIconBuilder,
-    Manager,
+    AppHandle, Emitter, Manager,
 };
 
 use crate::ipc_client::{
@@ -94,10 +94,23 @@ async fn update_watchlist(rules: Vec<SensitiveAppRule>) -> Result<(), String> {
     expect_ack(send_request(&endpoint, IpcRequest::UpdateWatchlist(rules)).await?)
 }
 
-fn send_tray_mode(mode: SecurityMode) {
+fn send_tray_mode(app: AppHandle, mode: SecurityMode) {
     let endpoint = default_endpoint();
     tauri::async_runtime::spawn(async move {
-        let _ = send_request(&endpoint, IpcRequest::SetSecurityMode(mode)).await;
+        let res = match send_request(&endpoint, IpcRequest::SetSecurityMode(mode)).await {
+            Ok(resp) => expect_ack(resp),
+            Err(err) => Err(err),
+        };
+        if let Err(err) = res {
+            let _ = app.emit(
+                "daemon://alert",
+                serde_json::json!({
+                    "severity": "warning",
+                    "code": "TRAY_ACTION_FAILED",
+                    "message": format!("Tray security mode change failed: {err}")
+                }),
+            );
+        }
     });
 }
 
@@ -131,16 +144,19 @@ pub fn run() {
                             let _ = win.set_focus();
                         }
                     }
-                    "mode_auto" => send_tray_mode(SecurityMode::AutoContext),
-                    "mode_l0" => {
-                        send_tray_mode(SecurityMode::ManualOverride(SecurityLevel::Level0Dormant))
-                    }
-                    "mode_l1" => send_tray_mode(SecurityMode::ManualOverride(
-                        SecurityLevel::Level1PublicShield,
-                    )),
-                    "mode_l2" => send_tray_mode(SecurityMode::ManualOverride(
-                        SecurityLevel::Level2PhantomMode,
-                    )),
+                    "mode_auto" => send_tray_mode(app.clone(), SecurityMode::AutoContext),
+                    "mode_l0" => send_tray_mode(
+                        app.clone(),
+                        SecurityMode::ManualOverride(SecurityLevel::Level0Dormant),
+                    ),
+                    "mode_l1" => send_tray_mode(
+                        app.clone(),
+                        SecurityMode::ManualOverride(SecurityLevel::Level1PublicShield),
+                    ),
+                    "mode_l2" => send_tray_mode(
+                        app.clone(),
+                        SecurityMode::ManualOverride(SecurityLevel::Level2PhantomMode),
+                    ),
                     "quit" => app.exit(0),
                     _ => {}
                 });

@@ -1,10 +1,10 @@
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use tracing::{info, warn};
 
-use crate::traffic::windivert_ffi::{WinDivertAddress, WinDivertDll};
+use crate::traffic::windivert_ffi::{WinDivertAddress, WinDivertDll, WinDivertHandle};
 
 /// Compute RFC 791 IPv4 header checksum over an IPv4 header slice (`checksum` field treated as 0).
 pub fn compute_ipv4_checksum(header: &[u8]) -> u16 {
@@ -221,10 +221,11 @@ pub fn segment_tls_app_data_packet(
     Some(out)
 }
 
-/// Mode B.1 WinDivert interceptor for outbound TLS ClientHello padding & TCP segmentation.
+/// Mode B.1 WinDivert interceptor for payload-preserving outbound TCP/TLS segmentation.
 pub struct WinDivertTlsPadder {
     stop_flag: Arc<AtomicBool>,
     padded_packets_total: Arc<AtomicU64>,
+    active_handle: Arc<Mutex<Option<Arc<WinDivertHandle>>>>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -232,13 +233,15 @@ impl WinDivertTlsPadder {
     pub fn start(hardware_drivers_enabled: bool) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let padded_packets_total = Arc::new(AtomicU64::new(0));
+        let active_handle = Arc::new(Mutex::new(None));
 
         let worker = if hardware_drivers_enabled {
             let stop_bg = Arc::clone(&stop_flag);
             let count_bg = Arc::clone(&padded_packets_total);
+            let handle_bg = Arc::clone(&active_handle);
             std::thread::Builder::new()
                 .name("windivert-tls-pad".to_string())
-                .spawn(move || run_windivert_loop(stop_bg, count_bg))
+                .spawn(move || run_windivert_loop(stop_bg, count_bg, handle_bg))
                 .ok()
         } else {
             None
@@ -247,6 +250,7 @@ impl WinDivertTlsPadder {
         Self {
             stop_flag,
             padded_packets_total,
+            active_handle,
             worker,
         }
     }
@@ -256,7 +260,10 @@ impl WinDivertTlsPadder {
     }
 
     pub fn stop(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
+        if let Some(handle) = self.active_handle.lock().unwrap().as_ref() {
+            handle.shutdown();
+        }
     }
 }
 
@@ -269,49 +276,72 @@ impl Drop for WinDivertTlsPadder {
     }
 }
 
-fn run_windivert_loop(stop_flag: Arc<AtomicBool>, padded_count: Arc<AtomicU64>) {
+fn run_windivert_loop(
+    stop_flag: Arc<AtomicBool>,
+    padded_count: Arc<AtomicU64>,
+    active_handle: Arc<Mutex<Option<Arc<WinDivertHandle>>>>,
+) {
+    if stop_flag.load(Ordering::Acquire) {
+        return;
+    }
+
     let handle = match WinDivertDll::load().and_then(|dll| {
         dll.open_network_filter("outbound and ip and tcp.DstPort == 443 and tcp.PayloadLength > 0")
     }) {
         Ok(h) => {
-            info!("WinDivert TLS record padder active on outbound TCP/443");
-            h
+            info!("WinDivert TLS record segmenter active on outbound TCP/443");
+            Arc::new(h)
         }
         Err(err) => {
-            warn!(error = %err, "WinDivert unavailable; Mode B TLS record padding running in standby");
+            warn!(error = %err, "WinDivert unavailable; Mode B TLS segmentation running in standby");
             return;
         }
     };
 
+    *active_handle.lock().unwrap() = Some(Arc::clone(&handle));
+    if stop_flag.load(Ordering::Acquire) {
+        handle.shutdown();
+    }
+
     let mut buf = vec![0u8; 65536];
     let mut addr = WinDivertAddress::default();
 
-    while !stop_flag.load(Ordering::Relaxed) {
+    while !stop_flag.load(Ordering::Acquire) {
         let Some(len) = handle.recv(&mut buf, &mut addr) else {
+            if stop_flag.load(Ordering::Acquire) {
+                break;
+            }
             continue;
         };
         let pkt = &buf[..len];
 
-        if let Some(mut padded) = pad_tls_client_hello_packet(pkt, 512) {
-            handle.calc_checksums(&mut padded, &mut addr);
-            if handle.send(&padded, &addr) {
-                padded_count.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-        }
-
+        // Only apply payload-preserving TCP segmentation in-flight; mutating TLS
+        // ClientHello bytes at L3 desyncs TCP SEQ/ACK without a bidirectional proxy
+        // and breaks TLS 1.2/1.3 Finished transcript hashes.
         if let Some(segments) = segment_tls_app_data_packet(pkt, 512) {
+            let mut sent_any = false;
             let mut all_sent = true;
             for mut seg in segments {
                 handle.calc_checksums(&mut seg, &mut addr);
-                all_sent &= handle.send(&seg, &addr);
+                if handle.send(&seg, &addr) {
+                    sent_any = true;
+                } else {
+                    all_sent = false;
+                    break;
+                }
             }
             if all_sent {
                 padded_count.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if sent_any {
+                warn!("partial WinDivert TCP segment injection failed; dropping remainder to avoid SEQ duplication");
                 continue;
             }
         }
 
         let _ = handle.send(pkt, &addr);
     }
+
+    *active_handle.lock().unwrap() = None;
 }

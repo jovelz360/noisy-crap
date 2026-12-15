@@ -11,10 +11,12 @@ use noisy_crap_ipc::DEFAULT_LINUX_SOCKET;
 #[cfg(target_os = "windows")]
 use noisy_crap_ipc::DEFAULT_WINDOWS_PIPE;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tracing::{debug, info, warn};
 
 use crate::policy::DaemonController;
+
+const MAX_IPC_CLIENTS: usize = 32;
 
 /// Default OS-native local IPC endpoint.
 pub fn default_ipc_endpoint() -> &'static str {
@@ -39,7 +41,9 @@ pub async fn run_ipc_server(
 
     let mut server = ServerOptions::new()
         .first_pipe_instance(true)
+        .reject_remote_clients(true)
         .create(&endpoint)?;
+    let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CLIENTS));
 
     info!(%endpoint, "Windows Named Pipe IPC server listening");
 
@@ -52,15 +56,32 @@ pub async fn run_ipc_server(
                 }
             }
             connect_res = server.connect() => {
-                connect_res?;
-                let client_pipe = server;
-                server = ServerOptions::new().create(&endpoint)?;
+                match connect_res {
+                    Ok(()) => {
+                        let client_pipe = server;
+                        server = ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create(&endpoint)?;
 
-                let ctrl = Arc::clone(&controller);
-                let sd = shutdown.clone();
-                tokio::spawn(async move {
-                    handle_client(client_pipe, ctrl, sd).await;
-                });
+                        if let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() {
+                            let ctrl = Arc::clone(&controller);
+                            let sd = shutdown.clone();
+                            tokio::spawn(async move {
+                                handle_client(client_pipe, ctrl, sd, permit).await;
+                            });
+                        } else {
+                            warn!("IPC client limit reached; dropping excess Named Pipe connection");
+                            drop(client_pipe);
+                        }
+                    }
+                    Err(err) => {
+                        warn!(error = %err, "Named Pipe connect failed; recreating pipe instance");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        server = ServerOptions::new()
+                            .reject_remote_clients(true)
+                            .create(&endpoint)?;
+                    }
+                }
             }
         }
     }
@@ -74,7 +95,7 @@ pub async fn run_ipc_server(
     controller: Arc<DaemonController>,
     mut shutdown: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::path::Path;
     use tokio::net::UnixListener;
 
@@ -84,16 +105,33 @@ pub async fn run_ipc_server(
             std::fs::create_dir_all(parent)?;
         }
     }
-    if sock_path.exists() {
-        let _ = std::fs::remove_file(sock_path);
+    match std::fs::symlink_metadata(sock_path) {
+        Ok(meta) => {
+            if meta.file_type().is_socket() {
+                std::fs::remove_file(sock_path)?;
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to replace non-socket path at IPC endpoint {}",
+                        sock_path.display()
+                    ),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
     }
 
     let listener = UnixListener::bind(sock_path)?;
-    let mode = std::env::var("NOISY_CRAP_SOCKET_MODE")
+    let raw_mode = std::env::var("NOISY_CRAP_SOCKET_MODE")
         .ok()
         .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0o"), 8).ok())
         .unwrap_or(0o660);
+    let masked = raw_mode & 0o660;
+    let mode = if masked == 0 { 0o660 } else { masked };
     std::fs::set_permissions(sock_path, std::fs::Permissions::from_mode(mode))?;
+    let conn_sem = Arc::new(Semaphore::new(MAX_IPC_CLIENTS));
 
     info!(%endpoint, mode = format_args!("{mode:o}"), "Linux Unix Domain Socket IPC server listening");
 
@@ -108,11 +146,16 @@ pub async fn run_ipc_server(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok((stream, _addr)) => {
-                        let ctrl = Arc::clone(&controller);
-                        let sd = shutdown.clone();
-                        tokio::spawn(async move {
-                            handle_client(stream, ctrl, sd).await;
-                        });
+                        if let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() {
+                            let ctrl = Arc::clone(&controller);
+                            let sd = shutdown.clone();
+                            tokio::spawn(async move {
+                                handle_client(stream, ctrl, sd, permit).await;
+                            });
+                        } else {
+                            warn!("IPC client limit reached; dropping excess Unix socket connection");
+                            drop(stream);
+                        }
                     }
                     Err(err) => {
                         warn!(error = %err, "Unix Domain Socket accept failed");
@@ -144,6 +187,7 @@ async fn handle_client<S>(
     stream: S,
     controller: Arc<DaemonController>,
     mut shutdown: watch::Receiver<bool>,
+    _permit: OwnedSemaphorePermit,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -155,10 +199,12 @@ async fn handle_client<S>(
         while let Some(env) = rx.recv().await {
             match encode_frame(&env) {
                 Ok(bytes) => {
-                    if writer.write_all(&bytes).await.is_err() {
-                        break;
-                    }
-                    if writer.flush().await.is_err() {
+                    let write_res = tokio::time::timeout(Duration::from_secs(5), async {
+                        writer.write_all(&bytes).await?;
+                        writer.flush().await
+                    })
+                    .await;
+                    if !matches!(write_res, Ok(Ok(()))) {
                         break;
                     }
                 }
@@ -173,16 +219,16 @@ async fn handle_client<S>(
     let mut chunk = [0u8; 4096];
     let mut subscribed = false;
 
-    loop {
+    'conn: loop {
         tokio::select! {
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
-                    break;
+                    break 'conn;
                 }
             }
             read_res = reader.read(&mut chunk) => {
                 match read_res {
-                    Ok(0) => break,
+                    Ok(0) => break 'conn,
                     Ok(n) => {
                         buf.extend_from_slice(&chunk[..n]);
                         loop {
@@ -201,10 +247,12 @@ async fn handle_client<S>(
                                                     shutdown.clone(),
                                                 );
                                             }
-                                            let _ = tx.send(IpcEnvelope::new(
+                                            if tx.send(IpcEnvelope::new(
                                                 env.id,
                                                 IpcMessage::Response(IpcResponse::Ack),
-                                            )).await;
+                                            )).await.is_err() {
+                                                break 'conn;
+                                            }
                                         } else {
                                             let resp = dispatch_request(&controller, req).await;
                                             if tx
@@ -212,7 +260,7 @@ async fn handle_client<S>(
                                                 .await
                                                 .is_err()
                                             {
-                                                break;
+                                                break 'conn;
                                             }
                                         }
                                     }
@@ -228,14 +276,14 @@ async fn handle_client<S>(
                                         }),
                                     )).await;
                                     buf.clear();
-                                    break;
+                                    break 'conn;
                                 }
                             }
                         }
                     }
                     Err(err) => {
                         debug!(error = %err, "IPC client read ended");
-                        break;
+                        break 'conn;
                     }
                 }
             }
@@ -543,7 +591,7 @@ mod tests {
         .await;
         assert_eq!(resp, IpcResponse::Ack);
 
-        let valid_wg = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=\nEndpoint = 203.0.113.10:51820\n";
+        let valid_wg = "[Interface]\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.66.0.2/32\n\n[Peer]\nPublicKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\nEndpoint = 203.0.113.10:51820\n";
         let (resp, _) = send_req(
             &mut client,
             &mut buf,

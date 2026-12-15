@@ -131,17 +131,25 @@ pub async fn run_stripper_server_with_socket(
                 }
             }
             res = udp.recv_from(&mut rx_buf) => {
-                let (n, src) = res?;
-                peer_addr = Some(src);
+                let (n, src) = match res {
+                    Ok(v) => v,
+                    Err(err) => {
+                        debug!(%err, "transient UDP recv error in stripper");
+                        continue;
+                    }
+                };
                 let mut first = true;
+                let mut authenticated = false;
                 loop {
                     let input = if first { first = false; &rx_buf[..n] } else { &[] };
                     match tunn.decapsulate(Some(src.ip()), input, &mut tun_buf) {
                         TunnResult::WriteToNetwork(pkt) => {
+                            authenticated = true;
                             let _ = udp.send_to(pkt, src).await;
                         }
                         TunnResult::WriteToTunnelV4(pkt, _)
                         | TunnResult::WriteToTunnelV6(pkt, _) => {
+                            authenticated = true;
                             let real_payload = if let Some(inner) = unwrap_chaff_from_ipv4_udp(pkt) {
                                 match decode_chaff_frame(inner) {
                                     Ok(DecodedChaffFrame::Chaff) => {
@@ -163,12 +171,18 @@ pub async fn run_stripper_server_with_socket(
                                 let _ = tx.send(real_payload).await;
                             }
                         }
-                        TunnResult::Done => break,
+                        TunnResult::Done => {
+                            authenticated = true;
+                            break;
+                        }
                         TunnResult::Err(err) => {
                             debug!(?err, "stripper decapsulate error");
                             break;
                         }
                     }
+                }
+                if authenticated {
+                    peer_addr = Some(src);
                 }
             }
         }
@@ -256,7 +270,7 @@ async fn run_self_test() -> Result<(), String> {
     }
 
     for _ in 0..2 {
-        let chaff = encode_chaff_frame(1400, &mut rng).map_err(|e| e.to_string())?;
+        let chaff = encode_chaff_frame(1360, &mut rng).map_err(|e| e.to_string())?;
         let chaff_ip = wrap_chaff_in_ipv4_udp(
             &chaff,
             [10, 66, 0, 2],
@@ -319,7 +333,7 @@ async fn main() {
         match run_self_test().await {
             Ok(()) => {
                 println!(
-                    "vps-chaff-stripper self-test PASSED (WireGuard Noise_IK handshake + 512B/1400B buckets + 2 chaff frames stripped)"
+                    "vps-chaff-stripper self-test PASSED (WireGuard Noise_IK handshake + 512B/1360B buckets + 2 chaff frames stripped)"
                 );
             }
             Err(err) => {

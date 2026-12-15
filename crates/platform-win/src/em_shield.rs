@@ -85,9 +85,8 @@ impl EmShield for WinEmShield {
 
     async fn set_active(&self, active: bool) -> PlatformResult<()> {
         let (config, target) = {
-            let mut guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap();
             debug!(active, "WinEmShield::set_active");
-            guard.active = active;
             (guard.config.clone(), guard.target)
         };
 
@@ -109,6 +108,7 @@ impl EmShield for WinEmShield {
             overlay.set_active(false);
         }
 
+        self.state.lock().unwrap().active = active;
         self.sync_bus_masking(active, &config);
         Ok(())
     }
@@ -118,19 +118,20 @@ impl EmShield for WinEmShield {
             let guard = self.state.lock().unwrap();
             (guard.active, guard.config.clone())
         };
-        let overlay_fps = self
-            .overlay
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or(0.0, |o| o.fps());
+        let (overlay_active, overlay_fps) = {
+            let guard = self.overlay.lock().unwrap();
+            match guard.as_ref() {
+                Some(ov) => (ov.is_active(), ov.fps()),
+                None => (false, 0.0),
+            }
+        };
 
         Ok(EmShieldStatus {
-            overlay_active: active,
+            overlay_active,
             target_mode: config.target_mode,
             overlay_fps,
-            lsb_dithering_active: active && config.lsb_dithering_enabled,
-            edge_softening_active: active && config.edge_softening_enabled,
+            lsb_dithering_active: active && overlay_active && config.lsb_dithering_enabled,
+            edge_softening_active: active && overlay_active && config.edge_softening_enabled,
             bus_masking_active: active && config.bus_masking_enabled && self.bus_masking.is_armed(),
             bus_masking_cpu_percent: self.bus_masking.cpu_percent(),
         })

@@ -74,8 +74,10 @@ mod wireguard_impl {
     use std::net::SocketAddr;
     use std::sync::atomic::Ordering;
     use std::sync::Arc;
+    use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
+    use boringtun::noise::errors::WireGuardError;
     use boringtun::noise::{Tunn, TunnResult};
     use boringtun::x25519::{PublicKey, StaticSecret};
     use noisy_crap_core::{PlatformError, PlatformResult};
@@ -99,6 +101,7 @@ mod wireguard_impl {
         inbound_rx: Option<mpsc::Receiver<Vec<u8>>>,
         shutdown_tx: watch::Sender<bool>,
         metrics: Arc<VpsTunnelMetrics>,
+        tun_rx_handle: Option<JoinHandle<()>>,
     }
 
     impl LinuxVpsChaffTunnel {
@@ -173,7 +176,7 @@ mod wireguard_impl {
             };
 
             #[cfg(target_os = "linux")]
-            if let Some(dev) = tun_dev.as_ref() {
+            let tun_rx_handle = if let Some(dev) = tun_dev.as_ref() {
                 let dev_rx = Arc::clone(dev);
                 let tx_out = outbound_tx.clone();
                 let sd_tun = shutdown_rx.clone();
@@ -188,8 +191,13 @@ mod wireguard_impl {
                             }
                         }
                     })
-                    .ok();
-            }
+                    .ok()
+            } else {
+                None
+            };
+
+            #[cfg(not(target_os = "linux"))]
+            let tun_rx_handle: Option<JoinHandle<()>> = None;
 
             #[cfg(not(target_os = "linux"))]
             let _ = hardware_drivers_enabled;
@@ -215,6 +223,7 @@ mod wireguard_impl {
                 inbound_rx: Some(inbound_rx),
                 shutdown_tx,
                 metrics,
+                tun_rx_handle,
             })
         }
 
@@ -242,6 +251,9 @@ mod wireguard_impl {
     impl Drop for LinuxVpsChaffTunnel {
         fn drop(&mut self) {
             self.stop();
+            if let Some(handle) = self.tun_rx_handle.take() {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -269,10 +281,11 @@ mod wireguard_impl {
         }
 
         let min_bucket = *buckets.iter().min().unwrap_or(&512);
-        let max_bucket = *buckets.iter().max().unwrap_or(&1400);
+        let max_bucket = *buckets.iter().max().unwrap_or(&1360);
         let chaff_bytes_per_sec = ((bandwidth_cap_kbps.max(16) as f64) * 1000.0 / 8.0).max(2048.0);
+        let avg_chaff_wire_bytes = 0.75 * (min_bucket as f64) + 0.25 * (max_bucket as f64) + 60.0;
         let chaff_interval_ms =
-            ((min_bucket as f64 / chaff_bytes_per_sec) * 1000.0).clamp(15.0, 1000.0) as u64;
+            ((avg_chaff_wire_bytes / chaff_bytes_per_sec) * 1000.0).clamp(15.0, 1000.0) as u64;
 
         let mut timer_tick = tokio::time::interval(Duration::from_millis(100));
         let mut chaff_tick = tokio::time::interval(Duration::from_millis(chaff_interval_ms));
@@ -285,6 +298,7 @@ mod wireguard_impl {
         let mut chaff_bytes_window: u64 = 0;
         let mut window_start = Instant::now();
         let mut last_real_sent = Instant::now();
+        let mut last_rehandshake: Option<Instant> = None;
 
         loop {
             tokio::select! {
@@ -350,6 +364,17 @@ mod wireguard_impl {
                     match tunnel.update_timers(&mut wg_dst) {
                         TunnResult::WriteToNetwork(pkt) => {
                             let _ = udp.send(pkt).await;
+                        }
+                        TunnResult::Err(WireGuardError::ConnectionExpired) => {
+                            metrics.tunnel_connected.store(false, Ordering::Relaxed);
+                            if last_rehandshake.map_or(true, |t| t.elapsed() >= Duration::from_secs(10)) {
+                                last_rehandshake = Some(Instant::now());
+                                if let TunnResult::WriteToNetwork(init_pkt) =
+                                    tunnel.format_handshake_initiation(&mut wg_dst, true)
+                                {
+                                    let _ = udp.send(init_pkt).await;
+                                }
+                            }
                         }
                         TunnResult::Err(_) => {
                             metrics.tunnel_connected.store(false, Ordering::Relaxed);

@@ -87,7 +87,6 @@ pub fn candidate_dll_paths(dll_name: &str) -> Vec<PathBuf> {
         }
     }
     paths.push(PathBuf::from(r"C:\ProgramData\NoisyCrap\drivers").join(dll_name));
-    paths.push(PathBuf::from(dll_name));
     paths
 }
 
@@ -99,6 +98,21 @@ unsafe fn resolve_symbol<T: Copy>(module: HMODULE, name: &[u8]) -> PlatformResul
         PlatformError::DriverRejected(format!("missing wintun.dll export: {label}"))
     })?;
     Ok(std::mem::transmute_copy(&proc))
+}
+
+#[cfg(target_os = "windows")]
+struct LoadedModule(HMODULE);
+
+#[cfg(target_os = "windows")]
+impl Drop for LoadedModule {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was obtained from `LoadLibraryW`.
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
 }
 
 impl WintunDll {
@@ -126,6 +140,8 @@ impl WintunDll {
             ));
         }
 
+        let mut guard = LoadedModule(module);
+
         // SAFETY: All symbols are checked for non-null before transmuting to their ABI signatures.
         unsafe {
             let create_adapter = resolve_symbol(module, b"WintunCreateAdapter\0")?;
@@ -140,8 +156,9 @@ impl WintunDll {
             let send_packet = resolve_symbol(module, b"WintunSendPacket\0")?;
 
             let _ = PWSTR::null();
+            let owned_module = std::mem::take(&mut guard.0);
             Ok(Self {
-                module,
+                module: owned_module,
                 create_adapter,
                 open_adapter,
                 close_adapter,

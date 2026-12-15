@@ -110,7 +110,7 @@ Even on encrypted HTTPS or VPN websites, someone sniffing Wi-Fi packets can some
     - **Local Decoy Noise:** Sends tiny, harmless, random background bursts timed around your real clicks so an observer can't tell when you actually hit "Send" or load a sensitive page.
     - **Decoy Scope Buttons:** Choose **LAN Dummy Bursts** (stays strictly inside the local network—uses zero internet data!), **Cover HTTPS / DNS**, or **Both**.
   - **Mode A · VPS WireGuard (Advanced — requires your own Linux VPS):**
-    - Routes traffic through an encrypted tunnel to your own server, padding packets into uniform fixed buckets (**512 B / 1400 B**) and filling quiet gaps with dummy chaff that your server strips away cleanly before forwarding to the internet.
+    - Routes traffic through an encrypted tunnel to your own server, padding packets into uniform fixed buckets (**512 B / 1360 B**) and filling quiet gaps with dummy chaff that your server strips away cleanly before forwarding to the internet.
     - To set it up, paste your WireGuard `.conf` text or click **Choose File** and press **Import WireGuard .conf**. Your private key stays locked safely inside the background daemon (never kept in the UI).
 - **Chaff / Decoy Bandwidth Cap Slider (`64` to `2048 kbps`):**
   - Sets a strict speed ceiling on decoy traffic so it never slows down your real browsing or burns through a mobile hotspot plan.

@@ -428,7 +428,7 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
     unsafe {
         let mut size: u32 = 0;
         let mut data: *mut c_void = std::ptr::null_mut();
-        if WlanQueryInterface(
+        let status = WlanQueryInterface(
             client.handle,
             &guid,
             wlan_intf_opcode_current_connection,
@@ -436,14 +436,20 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
             &mut size,
             &mut data,
             None,
-        ) == 0
-            && !data.is_null()
+        );
+        let _conn_mem = if status == 0 && !data.is_null() {
+            Some(WlanMem(data))
+        } else {
+            None
+        };
+        let mut phy_index: usize = 0;
+        if _conn_mem.is_some()
             && size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
         {
-            let _mem = WlanMem(data);
             let conn = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
             connected = conn.isState == wlan_interface_state_connected;
             let assoc = &conn.wlanAssociationAttributes;
+            phy_index = assoc.uDot11PhyIndex as usize;
             let raw_ssid_len = (assoc.dot11Ssid.uSSIDLength as usize).min(32);
             if raw_ssid_len > 0 {
                 ssid = Some(
@@ -470,7 +476,7 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
         let mut rssi_dbm = None;
         let mut rssi_size: u32 = 0;
         let mut rssi_ptr: *mut c_void = std::ptr::null_mut();
-        if WlanQueryInterface(
+        let rssi_status = WlanQueryInterface(
             client.handle,
             &guid,
             wlan_intf_opcode_rssi,
@@ -478,11 +484,13 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
             &mut rssi_size,
             &mut rssi_ptr,
             None,
-        ) == 0
-            && !rssi_ptr.is_null()
-            && rssi_size as usize >= std::mem::size_of::<i32>()
-        {
-            let _mem = WlanMem(rssi_ptr);
+        );
+        let _rssi_mem = if rssi_status == 0 && !rssi_ptr.is_null() {
+            Some(WlanMem(rssi_ptr))
+        } else {
+            None
+        };
+        if _rssi_mem.is_some() && rssi_size as usize >= std::mem::size_of::<i32>() {
             rssi_dbm = Some(*(rssi_ptr as *const i32));
         } else if let Some(q) = link_quality_percent {
             rssi_dbm = Some(signal_quality_to_rssi_dbm(u32::from(q)));
@@ -491,7 +499,7 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
         let mut active_band = WifiBand::Unknown;
         let mut ch_size: u32 = 0;
         let mut ch_ptr: *mut c_void = std::ptr::null_mut();
-        if WlanQueryInterface(
+        let ch_status = WlanQueryInterface(
             client.handle,
             &guid,
             wlan_intf_opcode_channel_number,
@@ -499,18 +507,20 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
             &mut ch_size,
             &mut ch_ptr,
             None,
-        ) == 0
-            && !ch_ptr.is_null()
-            && ch_size as usize >= std::mem::size_of::<u32>()
-        {
-            let _mem = WlanMem(ch_ptr);
+        );
+        let _ch_mem = if ch_status == 0 && !ch_ptr.is_null() {
+            Some(WlanMem(ch_ptr))
+        } else {
+            None
+        };
+        if _ch_mem.is_some() && ch_size as usize >= std::mem::size_of::<u32>() {
             active_band = channel_to_wifi_band(*(ch_ptr as *const u32));
         }
 
         let mut bg_scan_enabled = None;
         let mut bg_size: u32 = 0;
         let mut bg_ptr: *mut c_void = std::ptr::null_mut();
-        if WlanQueryInterface(
+        let bg_status = WlanQueryInterface(
             client.handle,
             &guid,
             wlan_intf_opcode_background_scan_enabled,
@@ -518,11 +528,13 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
             &mut bg_size,
             &mut bg_ptr,
             None,
-        ) == 0
-            && !bg_ptr.is_null()
-            && bg_size as usize >= std::mem::size_of::<BOOL>()
-        {
-            let _mem = WlanMem(bg_ptr);
+        );
+        let _bg_mem = if bg_status == 0 && !bg_ptr.is_null() {
+            Some(WlanMem(bg_ptr))
+        } else {
+            None
+        };
+        if _bg_mem.is_some() && bg_size as usize >= std::mem::size_of::<BOOL>() {
             bg_scan_enabled = Some((*(bg_ptr as *const BOOL)).as_bool());
         }
 
@@ -531,7 +543,7 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
         let mut tx_retries = None;
         let mut stat_size: u32 = 0;
         let mut stat_ptr: *mut c_void = std::ptr::null_mut();
-        if WlanQueryInterface(
+        let stat_status = WlanQueryInterface(
             client.handle,
             &guid,
             wlan_intf_opcode_statistics,
@@ -539,20 +551,31 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
             &mut stat_size,
             &mut stat_ptr,
             None,
-        ) == 0
-            && !stat_ptr.is_null()
-            && stat_size as usize >= std::mem::size_of::<WLAN_STATISTICS>()
-        {
-            let _mem = WlanMem(stat_ptr);
+        );
+        let _stat_mem = if stat_status == 0 && !stat_ptr.is_null() {
+            Some(WlanMem(stat_ptr))
+        } else {
+            None
+        };
+        if _stat_mem.is_some() && stat_size as usize >= std::mem::size_of::<WLAN_STATISTICS>() {
             let stats = &*(stat_ptr as *const WLAN_STATISTICS);
-            if stats.dwNumberOfPhys > 0 {
-                let phy = &stats.PhyCounters[0];
-                tx_frames = Some(phy.ullTransmittedFrameCount);
-                failed_frames = Some(phy.ullFailedCount);
-                tx_retries = Some(phy.ullRetryCount.saturating_add(phy.ullMultipleRetryCount));
+            let num_phys = stats.dwNumberOfPhys as usize;
+            if num_phys > 0 {
+                let phy_offset = std::mem::offset_of!(WLAN_STATISTICS, PhyCounters);
+                let phy_stride = std::mem::size_of::<
+                    windows::Win32::NetworkManagement::WiFi::WLAN_PHY_FRAME_STATISTICS,
+                >();
+                let idx = if phy_index < num_phys { phy_index } else { 0 };
+                let needed = phy_offset.saturating_add((idx + 1).saturating_mul(phy_stride));
+                if stat_size as usize >= needed {
+                    let phys = std::slice::from_raw_parts(stats.PhyCounters.as_ptr(), idx + 1);
+                    let phy = &phys[idx];
+                    tx_frames = Some(phy.ullTransmittedFrameCount);
+                    failed_frames = Some(phy.ullFailedCount);
+                    tx_retries = Some(phy.ullRetryCount.saturating_add(phy.ullMultipleRetryCount));
+                }
             } else {
                 tx_frames = Some(stats.MacUcastCounters.ullTransmittedFrameCount);
-                failed_frames = Some(stats.MacUcastCounters.ullDecryptFailureCount);
             }
         }
 
@@ -850,7 +873,7 @@ fn apply_wlan_mac_randomization(enabled: bool) {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::ERROR_SUCCESS;
     use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_DWORD,
+        RegCloseKey, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_WRITE, REG_BINARY,
     };
 
     let Some(guid) = active_wlan_guid() else {
@@ -881,14 +904,14 @@ fn apply_wlan_mac_randomization(enabled: bool) {
         return;
     }
 
-    let dword: u32 = if enabled { 1 } else { 0 };
+    let val: u32 = if enabled { 1 } else { 0 };
     let set_res = unsafe {
         RegSetValueExW(
             hkey,
             PCWSTR(val_name.as_ptr()),
             Some(0),
-            REG_DWORD,
-            Some(&dword.to_le_bytes()),
+            REG_BINARY,
+            Some(&val.to_le_bytes()),
         )
     };
     unsafe {
@@ -911,7 +934,11 @@ pub fn compute_tx_retry_percent(
     let delta_tx = curr_tx.saturating_sub(prev_tx);
     let delta_retry = curr_retry.saturating_sub(prev_retry);
     if delta_tx == 0 {
-        0.0
+        if delta_retry > 0 {
+            100.0
+        } else {
+            0.0
+        }
     } else {
         ((delta_retry as f64 / delta_tx as f64) * 100.0).clamp(0.0, 100.0) as f32
     }

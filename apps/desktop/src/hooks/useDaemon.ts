@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type {
@@ -166,8 +166,10 @@ export function useDaemon() {
   const [mode, setMode] = useState<"daemon" | "preview">("preview");
   const [alerts, setAlerts] = useState<DaemonAlertItem[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const refreshSeqRef = useRef(0);
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     if (!isTauriRuntime()) {
       setMode("preview");
       setConnected(false);
@@ -178,12 +180,14 @@ export function useDaemon() {
         invoke<IpcMetadata>("get_ipc_metadata"),
         invoke<DaemonStateSnapshot>("get_snapshot"),
       ]);
+      if (seq !== refreshSeqRef.current) return;
       setMeta(ipcMeta);
       setSnapshot(snap);
       setConnected(true);
       setMode("daemon");
       setError(null);
     } catch (err) {
+      if (seq !== refreshSeqRef.current) return;
       setConnected(false);
       setMode("preview");
       setError(err instanceof Error ? err.message : String(err));
@@ -192,6 +196,7 @@ export function useDaemon() {
           invoke<IpcMetadata>("get_ipc_metadata"),
           invoke<AppConfig>("get_default_config"),
         ]);
+        if (seq !== refreshSeqRef.current) return;
         setMeta(ipcMeta);
         setSnapshot((prev) => ({ ...prev, config: defaultCfg }));
       } catch {
@@ -208,46 +213,75 @@ export function useDaemon() {
     const unlisteners: Array<() => void> = [];
 
     (async () => {
-      const u1 = await listen<TelemetrySnapshot>("daemon://telemetry", (ev) => {
-        if (!active) return;
-        setSnapshot((prev) => ({ ...prev, telemetry: ev.payload }));
-        setConnected(true);
-        setMode("daemon");
-      });
-      const u2 = await listen<StateChangedPayload>("daemon://state-changed", (ev) => {
-        if (!active) return;
-        setSnapshot((prev) => ({
-          ...prev,
-          telemetry: {
-            ...prev.telemetry,
-            active_level: ev.payload.current,
-            last_transition_reason: ev.payload.reason,
-          },
-        }));
-      });
-      const u3 = await listen<AppConfig>("daemon://config-updated", (ev) => {
-        if (!active) return;
-        setSnapshot((prev) => ({ ...prev, config: ev.payload }));
-      });
-      const u4 = await listen<SecurityAlertPayload>("daemon://alert", (ev) => {
-        if (!active) return;
-        setAlerts((prev) => [
-          { ...ev.payload, id: Date.now() + Math.random() },
-          ...prev.slice(0, 4),
-        ]);
-      });
-      const u5 = await listen<ConnectionStatusPayload>("daemon://connection", (ev) => {
-        if (!active) return;
-        setConnected(ev.payload.connected);
-        if (ev.payload.connected) {
+      const register = async <T,>(
+        event: string,
+        handler: (payload: T) => void
+      ): Promise<boolean> => {
+        const unlisten = await listen<T>(event, (ev) => {
+          if (!active) return;
+          handler(ev.payload);
+        });
+        if (!active) {
+          unlisten();
+          return false;
+        }
+        unlisteners.push(unlisten);
+        return true;
+      };
+
+      if (
+        !(await register<TelemetrySnapshot>("daemon://telemetry", (payload) => {
+          setSnapshot((prev) => ({ ...prev, telemetry: payload }));
+          setConnected(true);
+          setMode("daemon");
+        }))
+      ) {
+        return;
+      }
+
+      if (
+        !(await register<StateChangedPayload>("daemon://state-changed", (payload) => {
+          setSnapshot((prev) => ({
+            ...prev,
+            telemetry: {
+              ...prev.telemetry,
+              active_level: payload.current,
+              last_transition_reason: payload.reason,
+            },
+          }));
+        }))
+      ) {
+        return;
+      }
+
+      if (
+        !(await register<AppConfig>("daemon://config-updated", (payload) => {
+          setSnapshot((prev) => ({ ...prev, config: payload }));
+        }))
+      ) {
+        return;
+      }
+
+      if (
+        !(await register<SecurityAlertPayload>("daemon://alert", (payload) => {
+          setAlerts((prev) => [
+            { ...payload, id: Date.now() + Math.random() },
+            ...prev.slice(0, 4),
+          ]);
+        }))
+      ) {
+        return;
+      }
+
+      await register<ConnectionStatusPayload>("daemon://connection", (payload) => {
+        setConnected(payload.connected);
+        if (payload.connected) {
           setMode("daemon");
           void refresh();
         } else {
           setMode("preview");
         }
       });
-
-      unlisteners.push(u1, u2, u3, u4, u5);
     })();
 
     return () => {
@@ -264,14 +298,23 @@ export function useDaemon() {
       args: Record<string, unknown>,
       optimisticUpdate: (prev: DaemonStateSnapshot) => DaemonStateSnapshot
     ) => {
-      setSnapshot(optimisticUpdate);
+      let prevSnapshot: DaemonStateSnapshot | null = null;
+      setSnapshot((prev) => {
+        prevSnapshot = prev;
+        return optimisticUpdate(prev);
+      });
       if (!isTauriRuntime()) return;
       try {
         await invoke(command, args);
         setError(null);
         await refresh();
       } catch (err) {
+        if (prevSnapshot) {
+          const rollback = prevSnapshot;
+          setSnapshot(rollback);
+        }
         setError(err instanceof Error ? err.message : String(err));
+        await refresh();
       }
     },
     [refresh]

@@ -10,17 +10,17 @@ Measured on Windows with `noisy-crap-bench` (`crates/daemon/src/bin/profile_leve
 
 | Security Level | Measured CPU (%) | Target CPU Budget | Working Set RAM (MB) | Overlay Active (FPS) | Bus Masking Active (Worker CPU) | Loopback Chaff Pkts | Status |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Level 0 (Dormant) | 0.000% | `< 0.5%` | 14.95 MB | `false` (0.0 FPS) | `false` (0.00%) | 0 | PASS |
-| Level 1 (Public Shield) | 0.000% | `~1%` | 15.07 MB | `false` (0.0 FPS) | `false` (0.00%) | 0 | PASS |
-| Level 2 (Phantom Mode) | 0.461% | `< 10%` | 78.39 MB | `true` (136.5 FPS) | `true` (0.27%) | 86 | PASS |
+| Level 0 (Dormant) | 0.000% | `< 0.5%` | 12.87 MB | `false` (0.0 FPS) | `false` (0.00%) | 0 | PASS |
+| Level 1 (Public Shield) | 0.103% | `~1%` | 13.03 MB | `false` (0.0 FPS) | `false` (0.00%) | 0 | PASS |
+| Level 2 (Phantom Mode) | 1.593% | `< 10%` | 76.34 MB | `true` (107.9 FPS) | `true` (0.25%) | 85 | PASS |
 
 ## Cryptographic & Framing Micro-Benchmarks (10,000 iterations each)
 
 | Operation | Total Time (ms) | Mean Latency (us/op) |
 | --- | --- | --- |
-| Mode A Chaff Encode+Decode (`[512, 1400]` B buckets, `ChaCha20Rng`) | 3.14 ms | 0.31 us/op |
-| Mode B RFC 7685 TLS ClientHello Padding (`512` B target record) | 2.74 ms | 0.27 us/op |
-| IPC Envelope Encode+Decode (`GetSnapshot`) | 9.68 ms | 0.97 us/op |
+| Mode A Chaff Encode+Decode (`[512, 1360]` B buckets, `ChaCha20Rng`) | 4.45 ms | 0.45 us/op |
+| Mode B RFC 7685 TLS ClientHello Padding (`512` B target record) | 2.08 ms | 0.21 us/op |
+| IPC Envelope Encode+Decode (`GetSnapshot`) | 7.22 ms | 0.72 us/op |
 
 ## Reproduction
 

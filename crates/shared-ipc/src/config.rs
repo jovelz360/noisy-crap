@@ -208,3 +208,42 @@ impl Default for BluetoothConfig {
         }
     }
 }
+
+impl AppConfig {
+    /// Clamp untrusted/persisted numeric fields and normalize defaults cleanly.
+    pub fn sanitize(&mut self) {
+        self.wifi.rssi_floor_dbm = self.wifi.rssi_floor_dbm.clamp(-95, -35);
+
+        self.em_shield.lsb_dithering_bits = self.em_shield.lsb_dithering_bits.clamp(1, 2);
+        self.em_shield.lsb_intensity = if self.em_shield.lsb_intensity.is_finite() {
+            self.em_shield.lsb_intensity.clamp(0.0, 1.0)
+        } else {
+            EmShieldConfig::default().lsb_intensity
+        };
+        self.em_shield.edge_softening_strength =
+            if self.em_shield.edge_softening_strength.is_finite() {
+                self.em_shield.edge_softening_strength.clamp(0.0, 1.0)
+            } else {
+                EmShieldConfig::default().edge_softening_strength
+            };
+        self.em_shield.bus_masking_intensity = if self.em_shield.bus_masking_intensity.is_finite() {
+            self.em_shield.bus_masking_intensity.clamp(0.05, 1.0)
+        } else {
+            EmShieldConfig::default().bus_masking_intensity
+        };
+
+        self.traffic_morph.bandwidth_cap_kbps =
+            self.traffic_morph.bandwidth_cap_kbps.clamp(16, 10_240);
+        if let Some(peer) = self.traffic_morph.vps_peer.as_mut() {
+            peer.bucket_sizes
+                .retain(|&b| (64..=crate::chaff::MAX_BUCKET_BYTES).contains(&b));
+            peer.bucket_sizes.sort_unstable();
+            peer.bucket_sizes.dedup();
+            if peer.bucket_sizes.is_empty() {
+                peer.bucket_sizes = crate::chaff::DEFAULT_BUCKETS.to_vec();
+            }
+        }
+
+        self.bluetooth.idle_timeout_secs = self.bluetooth.idle_timeout_secs.clamp(30, 86_400);
+    }
+}

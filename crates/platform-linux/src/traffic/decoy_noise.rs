@@ -36,6 +36,9 @@ impl DecoyNoiseEngine {
         loopback_sink: Option<SocketAddr>,
     ) -> std::io::Result<Self> {
         let udp = UdpSocket::bind("0.0.0.0:0").await?;
+        if matches!(scope, DecoyScope::LanDummyBursts) && loopback_sink.is_none() {
+            let _ = udp.set_ttl(1);
+        }
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let metrics = Arc::new(DecoyMetrics::default());
 

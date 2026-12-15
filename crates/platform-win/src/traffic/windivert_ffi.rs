@@ -52,12 +52,17 @@ type WinDivertSendFn = unsafe extern "system" fn(
 #[cfg(target_os = "windows")]
 type WinDivertCloseFn = unsafe extern "system" fn(handle: HANDLE) -> BOOL;
 #[cfg(target_os = "windows")]
+type WinDivertShutdownFn = unsafe extern "system" fn(handle: HANDLE, how: u32) -> BOOL;
+#[cfg(target_os = "windows")]
 type WinDivertHelperCalcChecksumsFn = unsafe extern "system" fn(
     p_packet: *mut c_void,
     packet_len: u32,
     p_addr: *mut WinDivertAddress,
     flags: u64,
 ) -> BOOL;
+
+#[cfg(target_os = "windows")]
+const WINDIVERT_SHUTDOWN_BOTH: u32 = 3;
 
 /// Dynamic FFI bindings to `WinDivert.dll` loaded at runtime via `LoadLibraryW`.
 pub struct WinDivertDll {
@@ -71,6 +76,8 @@ pub struct WinDivertDll {
     send: WinDivertSendFn,
     #[cfg(target_os = "windows")]
     close: WinDivertCloseFn,
+    #[cfg(target_os = "windows")]
+    shutdown: WinDivertShutdownFn,
     #[cfg(target_os = "windows")]
     calc_checksums: WinDivertHelperCalcChecksumsFn,
 }
@@ -99,6 +106,21 @@ unsafe fn resolve_symbol<T: Copy>(module: HMODULE, name: &[u8]) -> PlatformResul
     Ok(std::mem::transmute_copy(&proc))
 }
 
+#[cfg(target_os = "windows")]
+struct LoadedModule(HMODULE);
+
+#[cfg(target_os = "windows")]
+impl Drop for LoadedModule {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: `self.0` was obtained from `LoadLibraryW`.
+            unsafe {
+                let _ = FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
 impl WinDivertDll {
     #[cfg(target_os = "windows")]
     pub fn load() -> PlatformResult<Self> {
@@ -124,15 +146,25 @@ impl WinDivertDll {
             ));
         }
 
+        let mut guard = LoadedModule(module);
+
         // SAFETY: All symbols verified non-null before transmuting.
         unsafe {
+            let open = resolve_symbol(module, b"WinDivertOpen\0")?;
+            let recv = resolve_symbol(module, b"WinDivertRecv\0")?;
+            let send = resolve_symbol(module, b"WinDivertSend\0")?;
+            let close = resolve_symbol(module, b"WinDivertClose\0")?;
+            let shutdown = resolve_symbol(module, b"WinDivertShutdown\0")?;
+            let calc_checksums = resolve_symbol(module, b"WinDivertHelperCalcChecksums\0")?;
+            let owned_module = std::mem::take(&mut guard.0);
             Ok(Self {
-                module,
-                open: resolve_symbol(module, b"WinDivertOpen\0")?,
-                recv: resolve_symbol(module, b"WinDivertRecv\0")?,
-                send: resolve_symbol(module, b"WinDivertSend\0")?,
-                close: resolve_symbol(module, b"WinDivertClose\0")?,
-                calc_checksums: resolve_symbol(module, b"WinDivertHelperCalcChecksums\0")?,
+                module: owned_module,
+                open,
+                recv,
+                send,
+                close,
+                shutdown,
+                calc_checksums,
             })
         }
     }
@@ -218,6 +250,17 @@ impl WinDivertHandle {
                 addr as *mut WinDivertAddress,
                 0,
             );
+        }
+    }
+
+    /// Wakes any blocked `recv` loop and stops further packet queueing cleanly.
+    pub fn shutdown(&self) {
+        #[cfg(target_os = "windows")]
+        if !self.handle.is_invalid() {
+            // SAFETY: `self.handle` is owned by this struct until `Drop` closes it.
+            unsafe {
+                let _ = (self.dll.shutdown)(self.handle, WINDIVERT_SHUTDOWN_BOTH);
+            }
         }
     }
 }

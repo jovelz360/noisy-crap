@@ -131,14 +131,16 @@ fn worker_loop(control: Arc<BusMaskingControl>, u64_len: usize) {
         let buf = arena.get_or_insert_with(|| vec![0x5A5A_A5A5_5A5A_A5A5u64; u64_len]);
         let num_lines = buf.len() / CACHE_LINE_U64_STRIDE;
 
-        // Randomized burst duration (1..=6 ms) and sleep jitter (10..=45 ms)
-        // keeps single-thread duty <= ~38%, so total system CPU remains < 10% even on 4+ cores.
+        // Randomized burst duration (0.8..=6 ms) and core-scaled sleep jitter so total
+        // system CPU stays comfortably below the < 10% budget even on 1–2 core systems.
+        let core_scale = (4.0 / logical_cpus).max(1.0);
         let max_burst_us = (1_000.0 + intensity * 5_000.0) as u64;
         let burst_us = rng.gen_range(800..=max_burst_us.max(800));
-        let min_sleep_ms = (45.0 - intensity * 35.0).clamp(10.0, 45.0) as u64;
+        let min_sleep_ms = ((45.0 - intensity * 35.0).clamp(10.0, 45.0) * core_scale) as u64;
         let sleep_ms = rng.gen_range(min_sleep_ms..=(min_sleep_ms + 10));
 
-        let burst_start = Instant::now();
+        let cycle_start = Instant::now();
+        let burst_start = cycle_start;
         let burst_budget = Duration::from_micros(burst_us);
         let mut salt = rng.gen::<u64>();
 
@@ -161,7 +163,37 @@ fn worker_loop(control: Arc<BusMaskingControl>, u64_len: usize) {
         let elapsed_burst = burst_start.elapsed();
         control.burst_count.fetch_add(1, Ordering::Relaxed);
 
-        let total_cycle_secs = elapsed_burst.as_secs_f32() + (sleep_ms as f32 / 1000.0);
+        let sleep_deadline = Instant::now() + Duration::from_millis(sleep_ms);
+        {
+            let mut guard = control.state.lock().unwrap();
+            if !guard.armed || guard.shutdown {
+                control.cpu_percent_x100.store(0, Ordering::Relaxed);
+                if guard.shutdown {
+                    break;
+                }
+                continue;
+            }
+            while guard.armed && !guard.shutdown {
+                let now = Instant::now();
+                if now >= sleep_deadline {
+                    break;
+                }
+                let (next_guard, _) = control
+                    .cv
+                    .wait_timeout(guard, sleep_deadline.saturating_duration_since(now))
+                    .unwrap();
+                guard = next_guard;
+            }
+            if !guard.armed || guard.shutdown {
+                control.cpu_percent_x100.store(0, Ordering::Relaxed);
+                if guard.shutdown {
+                    break;
+                }
+                continue;
+            }
+        }
+
+        let total_cycle_secs = cycle_start.elapsed().as_secs_f32();
         let instant_cpu_pct = if total_cycle_secs > 0.0 {
             ((elapsed_burst.as_secs_f32() / total_cycle_secs) / logical_cpus) * 100.0
         } else {
@@ -176,15 +208,6 @@ fn worker_loop(control: Arc<BusMaskingControl>, u64_len: usize) {
         control
             .cpu_percent_x100
             .store((smoothed * 100.0).clamp(0.0, 10000.0) as u32, Ordering::Relaxed);
-
-        let guard = control.state.lock().unwrap();
-        if guard.shutdown {
-            break;
-        }
-        let _ = control
-            .cv
-            .wait_timeout(guard, Duration::from_millis(sleep_ms))
-            .unwrap();
     }
 }
 

@@ -406,7 +406,7 @@ mod tests {
             endpoint: server_addr.to_string(),
             server_public_key: B64.encode(server_pub.as_bytes()),
             client_address_cidr: "10.66.0.2/32".to_string(),
-            bucket_sizes: vec![512, 1400],
+            bucket_sizes: vec![512, 1360],
             has_private_key: true,
         };
         let tunnel = crate::traffic::vps_tunnel::LinuxVpsChaffTunnel::start_with_private_key(
@@ -438,7 +438,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(chaff_count.load(std::sync::atomic::Ordering::Relaxed) > 0);
         for sz in wire_sizes.lock().unwrap().iter() {
-            assert!(*sz == 572 || *sz == 1460, "unexpected WireGuard UDP packet size: {sz}");
+            assert!(*sz == 572 || *sz == 1420, "unexpected WireGuard UDP packet size: {sz}");
         }
 
         tunnel.stop();

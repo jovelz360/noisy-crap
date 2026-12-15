@@ -120,6 +120,36 @@ where
         return;
     }
 
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+
+    // Wait up to 5 seconds for explicit SubscribeEvents Ack before reporting connected.
+    let ack_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match decode_frame(&buf) {
+            Ok((env, consumed)) => {
+                buf.drain(..consumed);
+                if env.id == id {
+                    match env.payload {
+                        IpcMessage::Response(IpcResponse::Ack) => break,
+                        _ => return,
+                    }
+                }
+            }
+            Err(CodecError::IncompleteFrame) => {
+                let remaining = ack_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                match tokio::time::timeout(remaining, stream.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return,
+                    Ok(Ok(n)) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            Err(_) => return,
+        }
+    }
+
     let _ = app.emit(
         "daemon://connection",
         ConnectionPayload {
@@ -128,8 +158,6 @@ where
         },
     );
 
-    let mut buf = Vec::with_capacity(8192);
-    let mut tmp = [0u8; 4096];
     loop {
         match decode_frame(&buf) {
             Ok((env, consumed)) => {
@@ -187,18 +215,33 @@ where
 pub async fn send_request(endpoint: &str, request: IpcRequest) -> Result<IpcResponse, String> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PIPE_BUSY: i32 = 231;
+
     let mut client = {
         let mut last_err = None;
         let mut opened = None;
-        for _ in 0..10 {
+        let mut not_found_attempts = 0u32;
+        for _ in 0..25 {
             match ClientOptions::new().open(endpoint) {
                 Ok(c) => {
                     opened = Some(c);
                     break;
                 }
                 Err(err) => {
+                    let raw = err.raw_os_error();
                     last_err = Some(err);
-                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    if raw == Some(ERROR_PIPE_BUSY) {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    } else if raw == Some(ERROR_FILE_NOT_FOUND) {
+                        not_found_attempts += 1;
+                        if not_found_attempts >= 3 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                 }
             }
         }
@@ -257,9 +300,25 @@ pub fn spawn_event_subscriber(app: AppHandle, endpoint: String) {
         #[cfg(target_os = "windows")]
         {
             use tokio::net::windows::named_pipe::ClientOptions;
+            const ERROR_PIPE_BUSY: i32 = 231;
 
             loop {
-                let Ok(mut client) = ClientOptions::new().open(&endpoint) else {
+                let opened = match ClientOptions::new().open(&endpoint) {
+                    Ok(c) => Some(c),
+                    Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                        let mut busy_client = None;
+                        for _ in 0..10 {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            if let Ok(c) = ClientOptions::new().open(&endpoint) {
+                                busy_client = Some(c);
+                                break;
+                            }
+                        }
+                        busy_client
+                    }
+                    Err(_) => None,
+                };
+                let Some(mut client) = opened else {
                     let _ = app.emit(
                         "daemon://connection",
                         ConnectionPayload {

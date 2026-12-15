@@ -314,7 +314,7 @@ mod bench_runner {
         }
         println!("---");
         println!(
-            "Micro-benchmark ({iters} iters) Mode A Chaff Encode+Decode (512B/1400B): {:.2} ms ({:.2} us/op)",
+            "Micro-benchmark ({iters} iters) Mode A Chaff Encode+Decode (512B/1360B): {:.2} ms ({:.2} us/op)",
             chaff_ms,
             (chaff_ms * 1000.0) / iters as f64
         );

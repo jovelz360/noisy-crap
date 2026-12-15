@@ -147,11 +147,11 @@ pub fn mcs_downshift_detected(
     let Some(rate) = tx_bitrate_mbps else {
         return false;
     };
-    if rate < MIN_SAFE_PHY_MBPS {
+    if !rate.is_finite() || rate < MIN_SAFE_PHY_MBPS {
         return true;
     }
     if let Some(base) = baseline_tx_bitrate_mbps {
-        if base > 0.0 && rate < base * MIN_MCS_BITRATE_RATIO {
+        if base.is_finite() && base > 0.0 && rate < base * MIN_MCS_BITRATE_RATIO {
             return true;
         }
     }
@@ -159,7 +159,9 @@ pub fn mcs_downshift_detected(
 }
 
 fn tx_link_requires_full_power(health: &TxLinkHealth, rssi_floor_dbm: i32) -> bool {
-    health.packet_loss_percent > 2.0
+    !health.packet_loss_percent.is_finite()
+        || health.packet_loss_percent > 2.0
+        || !health.tx_retry_percent.is_finite()
         || health.tx_retry_percent > MAX_TX_RETRY_PERCENT
         || health.rssi_dbm < rssi_floor_dbm
         || mcs_downshift_detected(health.tx_bitrate_mbps, health.baseline_tx_bitrate_mbps)
@@ -168,15 +170,19 @@ fn tx_link_requires_full_power(health: &TxLinkHealth, rssi_floor_dbm: i32) -> bo
 /// MCS-locked, retry-guarded TX power step selector for Windows coarse driver levels.
 pub fn select_tx_power_step_guarded(health: TxLinkHealth, rssi_floor_dbm: i32) -> PowerStep {
     if tx_link_requires_full_power(&health, rssi_floor_dbm) {
-        PowerStep::Highest
-    } else if health.rssi_dbm >= -48 {
+        return PowerStep::Highest;
+    }
+    let headroom = health.rssi_dbm - rssi_floor_dbm;
+    if headroom >= 24 {
         PowerStep::Lowest
-    } else if health.rssi_dbm >= -56 {
+    } else if headroom >= 16 {
         PowerStep::MediumLow
-    } else if health.rssi_dbm >= -64 {
+    } else if headroom >= 8 {
         PowerStep::Medium
-    } else {
+    } else if headroom >= 4 {
         PowerStep::MediumHigh
+    } else {
+        PowerStep::Highest
     }
 }
 
@@ -286,6 +292,10 @@ struct PolicyRuntimeState {
     last_link_id: Option<(Option<String>, Option<String>)>,
     baseline_tx_bitrate_mbps: Option<f32>,
     rts_cts_armed: bool,
+    tx_power_trimmed: bool,
+    last_wifi: Option<WifiMetrics>,
+    wifi_poll_failures: u8,
+    last_focused: Option<ActiveWindowInfo>,
 }
 
 impl PolicyRuntimeState {
@@ -304,6 +314,10 @@ impl PolicyRuntimeState {
             last_link_id: None,
             baseline_tx_bitrate_mbps: None,
             rts_cts_armed: false,
+            tx_power_trimmed: false,
+            last_wifi: None,
+            wifi_poll_failures: 0,
+            last_focused: None,
         }
     }
 }
@@ -357,7 +371,7 @@ impl DaemonController {
         self.reconcile().await;
     }
 
-    /// Disarm active Level 2 components cleanly during graceful daemon shutdown.
+    /// Disarm active Level 2 components and restore TX/RTS defaults cleanly during graceful shutdown.
     pub async fn shutdown(&self) {
         let _guard = self.reconcile_lock.lock().await;
         if let Err(err) = self.backend.em_shield.set_active(false).await {
@@ -366,11 +380,32 @@ impl DaemonController {
         if let Err(err) = self.backend.traffic_morpher.stop().await {
             warn!(error = %err, "failed to stop traffic morpher on shutdown");
         }
-        if self.runtime.read().await.rts_cts_armed {
+        let (was_rts, was_tx) = {
+            let rt = self.runtime.read().await;
+            (rt.rts_cts_armed, rt.tx_power_trimmed)
+        };
+        if was_rts {
             if let Err(err) = self.backend.rf_controller.set_rts_threshold(None).await {
                 debug!(error = %err, "failed to restore RTS threshold on shutdown");
             }
             self.runtime.write().await.rts_cts_armed = false;
+        }
+        if was_tx {
+            let restore_target = match self.capabilities.rf.tx_power_granularity {
+                noisy_crap_ipc::TxPowerGranularity::ExactDbm => {
+                    Some(TxPowerTarget::ExactDbm(self.capabilities.rf.max_dbm.unwrap_or(20)))
+                }
+                noisy_crap_ipc::TxPowerGranularity::CoarseSteps => {
+                    Some(TxPowerTarget::Step(PowerStep::Highest))
+                }
+                noisy_crap_ipc::TxPowerGranularity::Unsupported => None,
+            };
+            if let Some(target) = restore_target {
+                if let Err(err) = self.backend.rf_controller.set_tx_power(target).await {
+                    debug!(error = %err, "failed to restore TX power on shutdown");
+                }
+            }
+            self.runtime.write().await.tx_power_trimmed = false;
         }
     }
 
@@ -415,21 +450,40 @@ impl DaemonController {
     /// Re-evaluate security posture from live Wi-Fi metrics and focused window state.
     pub async fn reconcile(&self) {
         let _guard = self.reconcile_lock.lock().await;
+        self.reconcile_locked().await;
+    }
+
+    async fn reconcile_locked(&self) {
         let cfg = self.config.read().await.clone();
 
         let wifi = match self.backend.rf_controller.poll_metrics().await {
-            Ok(m) => m,
+            Ok(m) => {
+                let mut rt = self.runtime.write().await;
+                rt.wifi_poll_failures = 0;
+                rt.last_wifi = Some(m.clone());
+                m
+            }
             Err(err) => {
                 debug!(error = %err, "rf_controller.poll_metrics failed");
-                WifiMetrics::default()
+                let mut rt = self.runtime.write().await;
+                rt.wifi_poll_failures = rt.wifi_poll_failures.saturating_add(1);
+                if rt.wifi_poll_failures <= 2 {
+                    rt.last_wifi.clone().unwrap_or_default()
+                } else {
+                    rt.last_wifi = None;
+                    WifiMetrics::default()
+                }
             }
         };
 
         let focused = match self.backend.window_watcher.active_window().await {
-            Ok(w) => w,
+            Ok(w) => {
+                self.runtime.write().await.last_focused = w.clone();
+                w
+            }
             Err(err) => {
                 debug!(error = %err, "window_watcher.active_window failed");
-                None
+                self.runtime.read().await.last_focused.clone()
             }
         };
 
@@ -475,11 +529,11 @@ impl DaemonController {
                     && wifi.tx_power.exact_dbm.is_none_or(|dbm| {
                         dbm >= self.capabilities.rf.max_dbm.unwrap_or(20)
                     });
-                if let Some(rate) = wifi.tx_bitrate_mbps.filter(|&r| r > 0.0) {
+                if let Some(rate) = wifi.tx_bitrate_mbps.filter(|&r| r.is_finite() && r > 0.0) {
                     if rt.baseline_tx_bitrate_mbps.is_none() || at_full_tx {
                         rt.baseline_tx_bitrate_mbps = Some(
                             rt.baseline_tx_bitrate_mbps
-                                .map_or(rate, |prev| prev.max(rate)),
+                                .map_or(rate, |prev| prev * 0.8 + rate * 0.2),
                         );
                     }
                 }
@@ -488,6 +542,7 @@ impl DaemonController {
         };
 
         let mut tx_trimmed = false;
+        let was_tx_trimmed = self.runtime.read().await.tx_power_trimmed;
         if cfg.wifi.dynamic_tx_power {
             match self.capabilities.rf.tx_power_granularity {
                 noisy_crap_ipc::TxPowerGranularity::ExactDbm => {
@@ -556,7 +611,33 @@ impl DaemonController {
                 }
                 noisy_crap_ipc::TxPowerGranularity::Unsupported => {}
             }
+        } else if was_tx_trimmed
+            || wifi.tx_power.step != PowerStep::Highest
+            || wifi
+                .tx_power
+                .exact_dbm
+                .is_some_and(|d| d < self.capabilities.rf.max_dbm.unwrap_or(20))
+        {
+            match self.capabilities.rf.tx_power_granularity {
+                noisy_crap_ipc::TxPowerGranularity::ExactDbm => {
+                    let max_dbm = self.capabilities.rf.max_dbm.unwrap_or(20);
+                    let _ = self
+                        .backend
+                        .rf_controller
+                        .set_tx_power(TxPowerTarget::ExactDbm(max_dbm))
+                        .await;
+                }
+                noisy_crap_ipc::TxPowerGranularity::CoarseSteps => {
+                    let _ = self
+                        .backend
+                        .rf_controller
+                        .set_tx_power(TxPowerTarget::Step(PowerStep::Highest))
+                        .await;
+                }
+                noisy_crap_ipc::TxPowerGranularity::Unsupported => {}
+            }
         }
+        self.runtime.write().await.tx_power_trimmed = tx_trimmed;
 
         let rts_was_armed = self.runtime.read().await.rts_cts_armed;
         if rts_was_armed != tx_trimmed {
@@ -739,17 +820,19 @@ impl DaemonController {
     }
 
     pub async fn set_security_mode(&self, mode: SecurityMode) -> Result<(), PlatformError> {
+        let _guard = self.reconcile_lock.lock().await;
         let updated = {
             let mut cfg = self.config.write().await;
             cfg.security_mode = mode;
             cfg.clone()
         };
         self.persist_and_broadcast(&updated);
-        self.reconcile().await;
+        self.reconcile_locked().await;
         Ok(())
     }
 
     pub async fn update_wifi_config(&self, mut wifi: WifiConfig) -> Result<(), PlatformError> {
+        let _guard = self.reconcile_lock.lock().await;
         wifi.rssi_floor_dbm = wifi.rssi_floor_dbm.clamp(-95, -35);
         self.backend
             .rf_controller
@@ -766,15 +849,28 @@ impl DaemonController {
             cfg.clone()
         };
         self.persist_and_broadcast(&updated);
-        self.reconcile().await;
+        self.reconcile_locked().await;
         Ok(())
     }
 
     pub async fn update_em_config(&self, mut em: EmShieldConfig) -> Result<(), PlatformError> {
+        let _guard = self.reconcile_lock.lock().await;
         em.lsb_dithering_bits = em.lsb_dithering_bits.clamp(1, 2);
-        em.lsb_intensity = em.lsb_intensity.clamp(0.0, 1.0);
-        em.edge_softening_strength = em.edge_softening_strength.clamp(0.0, 1.0);
-        em.bus_masking_intensity = em.bus_masking_intensity.clamp(0.0, 1.0);
+        em.lsb_intensity = if em.lsb_intensity.is_finite() {
+            em.lsb_intensity.clamp(0.0, 1.0)
+        } else {
+            0.75
+        };
+        em.edge_softening_strength = if em.edge_softening_strength.is_finite() {
+            em.edge_softening_strength.clamp(0.0, 1.0)
+        } else {
+            0.35
+        };
+        em.bus_masking_intensity = if em.bus_masking_intensity.is_finite() {
+            em.bus_masking_intensity.clamp(0.0, 1.0)
+        } else {
+            0.25
+        };
 
         self.backend.em_shield.apply_config(em.clone()).await?;
 
@@ -784,7 +880,7 @@ impl DaemonController {
             cfg.clone()
         };
         self.persist_and_broadcast(&updated);
-        self.reconcile().await;
+        self.reconcile_locked().await;
         Ok(())
     }
 
@@ -792,7 +888,12 @@ impl DaemonController {
         &self,
         mut traffic: TrafficMorphConfig,
     ) -> Result<(), PlatformError> {
+        let _guard = self.reconcile_lock.lock().await;
         traffic.bandwidth_cap_kbps = traffic.bandwidth_cap_kbps.clamp(16, 10_240);
+        // Preserve daemon-stored vps_peer BEFORE calling backend.apply_config
+        if traffic.vps_peer.is_none() {
+            traffic.vps_peer = self.config.read().await.traffic_morph.vps_peer.clone();
+        }
         self.backend
             .traffic_morpher
             .apply_config(traffic.clone())
@@ -800,15 +901,11 @@ impl DaemonController {
 
         let updated = {
             let mut cfg = self.config.write().await;
-            // Preserve daemon-stored vps_peer if UI toggles fields without re-importing
-            if traffic.vps_peer.is_none() {
-                traffic.vps_peer = cfg.traffic_morph.vps_peer.clone();
-            }
             cfg.traffic_morph = traffic;
             cfg.clone()
         };
         self.persist_and_broadcast(&updated);
-        self.reconcile().await;
+        self.reconcile_locked().await;
         Ok(())
     }
 
@@ -816,6 +913,7 @@ impl DaemonController {
         &self,
         conf_text: &str,
     ) -> Result<(), PlatformError> {
+        let _guard = self.reconcile_lock.lock().await;
         let peer = self
             .store
             .import_wireguard_conf(conf_text)
@@ -831,14 +929,16 @@ impl DaemonController {
             .apply_config(updated.traffic_morph.clone())
             .await?;
         self.persist_and_broadcast(&updated);
-        self.reconcile().await;
+        self.reconcile_locked().await;
         Ok(())
     }
 
     pub async fn update_bluetooth_config(
         &self,
-        bt: BluetoothConfig,
+        mut bt: BluetoothConfig,
     ) -> Result<(), PlatformError> {
+        let _guard = self.reconcile_lock.lock().await;
+        bt.idle_timeout_secs = bt.idle_timeout_secs.clamp(30, 86_400);
         self.backend.bluetooth_guard.apply_policy(bt.clone()).await?;
         let updated = {
             let mut cfg = self.config.write().await;
@@ -853,6 +953,7 @@ impl DaemonController {
         &self,
         duration_secs: u64,
     ) -> Result<(), PlatformError> {
+        let _guard = self.reconcile_lock.lock().await;
         let clamped = duration_secs.clamp(10, 300);
         self.backend
             .bluetooth_guard
@@ -864,13 +965,14 @@ impl DaemonController {
         &self,
         rules: Vec<SensitiveAppRule>,
     ) -> Result<(), PlatformError> {
+        let _guard = self.reconcile_lock.lock().await;
         let updated = {
             let mut cfg = self.config.write().await;
             cfg.sensitive_apps = rules;
             cfg.clone()
         };
         self.persist_and_broadcast(&updated);
-        self.reconcile().await;
+        self.reconcile_locked().await;
         Ok(())
     }
 }
@@ -885,6 +987,7 @@ fn now_unix_ms() -> u64 {
 struct ProcessSampler {
     last_wall: Instant,
     last_cpu_100ns: Option<u64>,
+    last_cpu_pct: f32,
 }
 
 impl ProcessSampler {
@@ -892,6 +995,7 @@ impl ProcessSampler {
         Self {
             last_wall: Instant::now(),
             last_cpu_100ns: read_process_cpu_100ns(),
+            last_cpu_pct: 0.0,
         }
     }
 
@@ -899,21 +1003,27 @@ impl ProcessSampler {
         let ram_mb = read_process_ram_mb();
         let now = Instant::now();
         let elapsed_secs = now.duration_since(self.last_wall).as_secs_f64();
+        if elapsed_secs <= 0.05 {
+            return (self.last_cpu_pct, ram_mb);
+        }
         let cpu_pct = match (self.last_cpu_100ns, read_process_cpu_100ns()) {
-            (Some(prev), Some(curr)) if elapsed_secs > 0.05 => {
+            (Some(prev), Some(curr)) => {
                 let delta_secs = (curr.saturating_sub(prev)) as f64 / 10_000_000.0;
                 let cpus = std::thread::available_parallelism()
                     .map(|n| n.get() as f64)
                     .unwrap_or(1.0);
                 self.last_wall = now;
                 self.last_cpu_100ns = Some(curr);
-                ((delta_secs / (elapsed_secs * cpus)) * 100.0).clamp(0.0, 100.0) as f32
+                let computed = ((delta_secs / (elapsed_secs * cpus)) * 100.0).clamp(0.0, 100.0) as f32;
+                self.last_cpu_pct = computed;
+                computed
             }
-            (_, curr) => {
+            (None, curr) => {
                 self.last_wall = now;
                 self.last_cpu_100ns = curr;
-                0.0
+                self.last_cpu_pct
             }
+            (Some(_), None) => self.last_cpu_pct,
         };
         (cpu_pct, ram_mb)
     }
@@ -1224,7 +1334,9 @@ mod tests {
         assert_eq!(select_tx_power_step(-44, 0.0, -72), PowerStep::Lowest);
         assert_eq!(select_tx_power_step(-54, 0.0, -72), PowerStep::MediumLow);
         assert_eq!(select_tx_power_step(-62, 0.0, -72), PowerStep::Medium);
-        assert_eq!(select_tx_power_step(-70, 0.0, -72), PowerStep::MediumHigh);
+        assert_eq!(select_tx_power_step(-67, 0.0, -72), PowerStep::MediumHigh);
+        assert_eq!(select_tx_power_step(-70, 0.0, -72), PowerStep::Highest);
+        assert_eq!(select_tx_power_step(-67, 0.0, -60), PowerStep::Highest);
         assert_eq!(select_tx_power_step(-76, 0.0, -72), PowerStep::Highest);
         assert_eq!(select_tx_power_step(-40, 3.5, -72), PowerStep::Highest);
 

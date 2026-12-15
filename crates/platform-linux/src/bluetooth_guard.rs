@@ -76,6 +76,7 @@ struct State {
     config: BluetoothConfig,
     asleep: bool,
     pairing_expires_at: Option<Instant>,
+    pairing_gen: u64,
     last_activity: Instant,
     hardware_mutations_enabled: bool,
 }
@@ -86,6 +87,7 @@ impl Default for State {
             config: BluetoothConfig::default(),
             asleep: false,
             pairing_expires_at: None,
+            pairing_gen: 0,
             last_activity: Instant::now(),
             hardware_mutations_enabled: true,
         }
@@ -97,12 +99,14 @@ impl Default for State {
 /// and idle adapter power-off (`Powered=false` / `rfkill`).
 pub struct LinuxBluetoothGuard {
     state: Arc<Mutex<State>>,
+    hw_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LinuxBluetoothGuard {
     pub fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(State::default())),
+            hw_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -113,6 +117,7 @@ impl LinuxBluetoothGuard {
                 hardware_mutations_enabled: false,
                 ..State::default()
             })),
+            hw_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -126,14 +131,13 @@ impl Default for LinuxBluetoothGuard {
 #[async_trait]
 impl BluetoothGuard for LinuxBluetoothGuard {
     async fn apply_policy(&self, config: BluetoothConfig) -> PlatformResult<()> {
+        let _hw_guard = self.hw_lock.lock().await;
         let (should_cloak, enforce_le, hardware_mutations) = {
             let mut guard = self.state.lock().unwrap();
             debug!(?config, "LinuxBluetoothGuard::apply_policy");
-            let now = Instant::now();
-            if guard.pairing_expires_at.is_some_and(|exp| exp <= now) {
-                guard.pairing_expires_at = None;
-            }
-            let pairing_open = guard.pairing_expires_at.is_some();
+            let pairing_open = guard
+                .pairing_expires_at
+                .is_some_and(|exp| exp > Instant::now());
             guard.config = config.clone();
             (
                 config.auto_cloak && !pairing_open && !guard.asleep,
@@ -149,9 +153,7 @@ impl BluetoothGuard for LinuxBluetoothGuard {
                     live::set_bluez_discoverable_pairable(false, false);
                     let _ = live::send_hci_scan_enable(0x00);
                 }
-                if enforce_le {
-                    live::enforce_le_secure_connections_knob();
-                }
+                live::enforce_le_secure_connections_knob(enforce_le);
             })
             .await
             .map_err(|e| PlatformError::Internal(format!("BT policy join error: {e}")))?;
@@ -164,16 +166,8 @@ impl BluetoothGuard for LinuxBluetoothGuard {
 
     async fn allow_temporary_pairing(&self, duration_secs: u64) -> PlatformResult<()> {
         let clamped = duration_secs.clamp(5, 600);
-        let expires_at = Instant::now() + Duration::from_secs(clamped);
-
-        let hardware_mutations = {
-            let mut guard = self.state.lock().unwrap();
-            debug!(duration_secs = clamped, "LinuxBluetoothGuard::allow_temporary_pairing");
-            guard.asleep = false;
-            guard.pairing_expires_at = Some(expires_at);
-            guard.last_activity = Instant::now();
-            guard.hardware_mutations_enabled
-        };
+        let hardware_mutations = self.state.lock().unwrap().hardware_mutations_enabled;
+        let _hw_guard = self.hw_lock.lock().await;
 
         #[cfg(target_os = "linux")]
         if hardware_mutations {
@@ -189,17 +183,32 @@ impl BluetoothGuard for LinuxBluetoothGuard {
         #[cfg(not(target_os = "linux"))]
         let _ = hardware_mutations;
 
+        let expires_at = Instant::now() + Duration::from_secs(clamped);
+        let my_gen = {
+            let mut guard = self.state.lock().unwrap();
+            debug!(duration_secs = clamped, "LinuxBluetoothGuard::allow_temporary_pairing");
+            guard.asleep = false;
+            guard.pairing_gen = guard.pairing_gen.wrapping_add(1);
+            guard.pairing_expires_at = Some(expires_at);
+            guard.last_activity = Instant::now();
+            guard.pairing_gen
+        };
+
         let state_bg = Arc::clone(&self.state);
+        let hw_bg = Arc::clone(&self.hw_lock);
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(clamped)).await;
+            tokio::time::sleep_until(tokio::time::Instant::from_std(expires_at)).await;
+            let _hw_guard = hw_bg.lock().await;
             let (recloak, hw) = {
                 let mut guard = state_bg.lock().unwrap();
-                match guard.pairing_expires_at {
-                    Some(exp) if exp <= Instant::now() => {
-                        guard.pairing_expires_at = None;
-                        (guard.config.auto_cloak && !guard.asleep, guard.hardware_mutations_enabled)
-                    }
-                    _ => (false, false),
+                if guard.pairing_gen != my_gen {
+                    (false, false)
+                } else {
+                    guard.pairing_expires_at = None;
+                    (
+                        guard.config.auto_cloak && !guard.asleep,
+                        guard.hardware_mutations_enabled,
+                    )
                 }
             };
             #[cfg(target_os = "linux")]
@@ -220,15 +229,10 @@ impl BluetoothGuard for LinuxBluetoothGuard {
     }
 
     async fn set_radio_sleep(&self, asleep: bool) -> PlatformResult<()> {
+        let _hw_guard = self.hw_lock.lock().await;
         let (hardware_mutations, recloak_on_wake) = {
-            let mut guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap();
             debug!(asleep, "LinuxBluetoothGuard::set_radio_sleep");
-            guard.asleep = asleep;
-            if asleep {
-                guard.pairing_expires_at = None;
-            } else {
-                guard.last_activity = Instant::now();
-            }
             (
                 guard.hardware_mutations_enabled,
                 !asleep && guard.config.auto_cloak,
@@ -251,6 +255,14 @@ impl BluetoothGuard for LinuxBluetoothGuard {
         #[cfg(not(target_os = "linux"))]
         let _ = (hardware_mutations, recloak_on_wake);
 
+        let mut guard = self.state.lock().unwrap();
+        guard.asleep = asleep;
+        if asleep {
+            guard.pairing_gen = guard.pairing_gen.wrapping_add(1);
+            guard.pairing_expires_at = None;
+        } else {
+            guard.last_activity = Instant::now();
+        }
         Ok(())
     }
 
@@ -264,21 +276,19 @@ impl BluetoothGuard for LinuxBluetoothGuard {
 
         let mut guard = self.state.lock().unwrap();
         let now = Instant::now();
-        if let Some(exp) = guard.pairing_expires_at {
-            if exp <= now {
-                guard.pairing_expires_at = None;
-            }
-        }
-
         let pairing_remaining = guard
             .pairing_expires_at
+            .filter(|&exp| exp > now)
             .map(|exp| exp.saturating_duration_since(now).as_secs().max(1));
 
         if hw.active_connections > 0 || pairing_remaining.is_some() {
             guard.last_activity = now;
         }
 
-        let is_asleep = guard.asleep || (hw.radio_present && !hw.powered);
+        if hw.radio_present && guard.hardware_mutations_enabled {
+            guard.asleep = !hw.powered;
+        }
+        let is_asleep = guard.asleep;
         let radio_state = if !hw.radio_present && guard.hardware_mutations_enabled {
             BluetoothRadioState::Unavailable
         } else if is_asleep {
@@ -327,6 +337,7 @@ mod live {
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
     use std::process::Command;
+    use std::time::Duration;
 
     use noisy_crap_core::{PlatformError, PlatformResult};
     use tracing::debug;
@@ -344,7 +355,26 @@ mod live {
         hci_channel: u16,
     }
 
+    fn find_primary_hci() -> (u16, String) {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/bluetooth") {
+            let mut devs: Vec<(u16, String)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    let idx = name.strip_prefix("hci")?.parse::<u16>().ok()?;
+                    Some((idx, name))
+                })
+                .collect();
+            devs.sort_by_key(|(idx, _)| *idx);
+            if let Some(first) = devs.into_iter().next() {
+                return first;
+            }
+        }
+        (0, "hci0".to_string())
+    }
+
     pub fn send_hci_scan_enable(scan_enable: u8) -> Result<(), String> {
+        let (hci_idx, hci_name) = find_primary_hci();
         let pkt = hci_write_scan_enable_cmd(scan_enable);
         unsafe {
             let fd = libc::socket(AF_BLUETOOTH, libc::SOCK_RAW, BTPROTO_HCI);
@@ -353,7 +383,7 @@ mod live {
             }
             let mut addr: SockAddrHci = zeroed();
             addr.hci_family = AF_BLUETOOTH as u16;
-            addr.hci_dev = 0; // hci0
+            addr.hci_dev = hci_idx;
             addr.hci_channel = HCI_CHANNEL_RAW;
 
             if libc::bind(
@@ -364,7 +394,7 @@ mod live {
             {
                 let err = *libc::__errno_location();
                 libc::close(fd);
-                return Err(format!("HCI bind(hci0) failed: errno {err}"));
+                return Err(format!("HCI bind({hci_name}) failed: errno {err}"));
             }
 
             let written = libc::write(fd, pkt.as_ptr() as *const c_void, pkt.len());
@@ -378,13 +408,15 @@ mod live {
     }
 
     pub fn set_bluez_discoverable_pairable(discoverable: bool, pairable: bool) {
+        let (_, hci_name) = find_primary_hci();
+        let obj_path = format!("/org/bluez/{hci_name}");
         let d_val = if discoverable { "true" } else { "false" };
         let p_val = if pairable { "true" } else { "false" };
         let _ = Command::new("busctl")
             .args([
                 "set-property",
                 "org.bluez",
-                "/org/bluez/hci0",
+                &obj_path,
                 "org.bluez.Adapter1",
                 "Discoverable",
                 "b",
@@ -395,7 +427,7 @@ mod live {
             .args([
                 "set-property",
                 "org.bluez",
-                "/org/bluez/hci0",
+                &obj_path,
                 "org.bluez.Adapter1",
                 "Pairable",
                 "b",
@@ -405,12 +437,14 @@ mod live {
     }
 
     pub fn set_bluez_radio_power(powered: bool) -> PlatformResult<()> {
+        let (_, hci_name) = find_primary_hci();
+        let obj_path = format!("/org/bluez/{hci_name}");
         let p_val = if powered { "true" } else { "false" };
         let dbus_res = Command::new("busctl")
             .args([
                 "set-property",
                 "org.bluez",
-                "/org/bluez/hci0",
+                &obj_path,
                 "org.bluez.Adapter1",
                 "Powered",
                 "b",
@@ -426,7 +460,23 @@ mod live {
             .args([rfkill_arg, "bluetooth"])
             .output();
         match rf_res {
-            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) if o.status.success() => {
+                if powered {
+                    std::thread::sleep(Duration::from_millis(120));
+                    let _ = Command::new("busctl")
+                        .args([
+                            "set-property",
+                            "org.bluez",
+                            &obj_path,
+                            "org.bluez.Adapter1",
+                            "Powered",
+                            "b",
+                            "true",
+                        ])
+                        .output();
+                }
+                Ok(())
+            }
             Ok(o) => Err(PlatformError::PermissionDenied(format!(
                 "Bluetooth radio power toggle failed (D-Bus & rfkill): {}",
                 String::from_utf8_lossy(&o.stderr)
@@ -437,13 +487,21 @@ mod live {
         }
     }
 
-    pub fn enforce_le_secure_connections_knob() {
-        // BlueZ management CLI enforces LE Secure Connections Only mode & SSP
-        let out = Command::new("btmgmt").args(["sc", "only"]).output();
-        let _ = Command::new("btmgmt").args(["ssp", "on"]).output();
-        // Kernel debugfs KNOB floor (when mounted & writable by root): 16-byte min key size
-        let _ = std::fs::write("/sys/kernel/debug/bluetooth/hci0/min_key_size", "16\n");
-        debug!(?out, "enforced Linux BlueZ LE Secure Connections / KNOB protection");
+    pub fn enforce_le_secure_connections_knob(enforce: bool) {
+        let (hci_idx, hci_name) = find_primary_hci();
+        let idx_str = hci_idx.to_string();
+        let debugfs_path = format!("/sys/kernel/debug/bluetooth/{hci_name}/min_key_size");
+        if enforce {
+            // SSP must be enabled before `sc only` is accepted by BlueZ mgmt
+            let _ = Command::new("btmgmt").args(["--index", &idx_str, "ssp", "on"]).output();
+            let out = Command::new("btmgmt").args(["--index", &idx_str, "sc", "only"]).output();
+            let _ = std::fs::write(&debugfs_path, "16\n");
+            debug!(?out, %hci_name, "enforced Linux BlueZ LE Secure Connections / KNOB protection");
+        } else {
+            let out = Command::new("btmgmt").args(["--index", &idx_str, "sc", "on"]).output();
+            let _ = std::fs::write(&debugfs_path, "7\n");
+            debug!(?out, %hci_name, "relaxed Linux BlueZ LE Secure Connections policy");
+        }
     }
 
     pub fn query_bluez_hardware_snapshot() -> BluezAdapterSnapshot {

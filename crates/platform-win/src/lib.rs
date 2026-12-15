@@ -274,7 +274,7 @@ mod tests {
             endpoint: server_addr.to_string(),
             server_public_key: B64.encode(server_pub.as_bytes()),
             client_address_cidr: "10.66.0.2/32".to_string(),
-            bucket_sizes: vec![512, 1400],
+            bucket_sizes: vec![512, 1360],
             has_private_key: true,
         };
         let tunnel = traffic::vps_tunnel::VpsChaffTunnel::start_with_private_key(
@@ -310,10 +310,10 @@ mod tests {
             chaff_count.load(std::sync::atomic::Ordering::Relaxed) > 0,
             "expected adaptive dummy chaff packets"
         );
-        // Every encrypted WireGuard data packet must match fixed 512B or 1400B bucket + 28B inner IP/UDP + 32B WG overhead (572 or 1460)
+        // Every encrypted WireGuard data packet must match fixed 512B or 1360B bucket + 28B inner IP/UDP + 32B WG overhead (572 or 1420)
         for sz in wire_sizes.lock().unwrap().iter() {
             assert!(
-                *sz == 572 || *sz == 1460,
+                *sz == 572 || *sz == 1420,
                 "unexpected encrypted wire packet size {sz}"
             );
         }

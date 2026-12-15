@@ -76,17 +76,19 @@ impl LinuxTrafficMorpher {
     }
 
     async fn start_engine_locked(&self) -> PlatformResult<()> {
-        let (cfg, hw, sink) = {
+        let (old_engine, cfg, hw, sink) = {
             let mut guard = self.inner.lock().unwrap();
-            if let Some(old) = guard.engine.take() {
-                drop(old);
-            }
+            guard.active = false;
             (
+                guard.engine.take(),
                 guard.config.clone(),
                 guard.hardware_drivers_enabled,
                 guard.loopback_decoy_sink,
             )
         };
+        if let Some(old) = old_engine {
+            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
+        }
 
         let engine = match cfg.mode {
             TrafficMorphMode::VpsWireGuard => {
@@ -164,6 +166,9 @@ impl TrafficMorpher for LinuxTrafficMorpher {
 
     async fn start(&self) -> PlatformResult<()> {
         let _op_guard = self.async_lock.lock().await;
+        if self.inner.lock().unwrap().active {
+            return Ok(());
+        }
         self.start_engine_locked().await
     }
 
@@ -175,7 +180,7 @@ impl TrafficMorpher for LinuxTrafficMorpher {
             guard.engine.take()
         };
         if let Some(eng) = prev {
-            match eng {
+            match &eng {
                 ActiveEngine::ModeA { tunnel, .. } => tunnel.stop(),
                 ActiveEngine::ModeB {
                     tls_padder, decoy, ..
@@ -188,6 +193,7 @@ impl TrafficMorpher for LinuxTrafficMorpher {
                     }
                 }
             }
+            let _ = tokio::task::spawn_blocking(move || drop(eng)).await;
         }
         Ok(())
     }

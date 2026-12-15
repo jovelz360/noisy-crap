@@ -1,8 +1,8 @@
 # Zero-Silhouette (`noisy-crap`) — Pre-Public Ultimate Verification & Benchmark Report
 
-**Verification Date:** December 11, 2026  
+**Verification Date:** December 15, 2026  
 **Workspace:** `d:\Projects\noisy crap`  
-**Pre-Public Verdict:** **GO — PASS** *(46/46 Rust tests pass, 0 warnings; Linux cross-check passes; Windows release benchmarks exceed all targets; desktop UI production build & interactive QA pass with 0 JS errors; 0 secret leaks in tracked files).*
+**Pre-Public Verdict:** **GO — PASS** *(47/47 Rust tests pass across workspace + loopback suites, 0 warnings; Linux cross-check passes; Windows release benchmarks exceed all targets; desktop UI production build passes with 0 TS/Vite errors; 0 secret leaks in tracked files).*
 
 > [!NOTE]
 > **Honest Scope Disclosure:** All Windows builds, D3D11 DirectX shaders, Named Pipe IPC, interactive UI controls, and Windows release benchmarks were executed and verified live on this Windows 11/10 (`12` logical CPUs) host. Native Linux compilation (`x86_64-unknown-linux-gnu`) was verified via `cargo check --no-default-features --tests --bins`, while live Linux kernel `nl80211`/`tun`/`NFQUEUE` runtime execution requires a native Linux host (WSL/Docker are unavailable on this workstation).
@@ -12,23 +12,23 @@
 ## 1. Rust Workspace Test Suite & Cross-Platform Audit
 
 **Commands Executed:**
-1. `$env:PATH = "$env:LOCALAPPDATA\Programs\llvm-mingw\bin;$env:PATH"; cargo +stable-x86_64-pc-windows-gnullvm test --workspace -- --skip loopback` -> **43 passed, 0 failed, 0 warnings**
-2. `cargo +stable-x86_64-pc-windows-gnullvm test -p noisy-crap-win loopback -- --nocapture` -> **1 passed, 0 failed**
-3. `cargo +stable-x86_64-pc-windows-gnullvm test -p noisy-crap-linux loopback -- --nocapture` -> **1 passed, 0 failed**
-4. `cargo +stable-x86_64-pc-windows-gnullvm test -p noisy-crap-vps-stripper loopback -- --nocapture` -> **1 passed, 0 failed**
+1. `$env:PATH = "$env:LOCALAPPDATA\Programs\llvm-mingw\bin;$env:PATH"; cargo +stable-x86_64-pc-windows-gnullvm test --workspace -- --skip loopback` -> **44 passed, 0 failed, 0 warnings**
+2. `cargo +stable-x86_64-pc-windows-gnullvm test -p noisy-crap-win loopback` -> **1 passed, 0 failed**
+3. `cargo +stable-x86_64-pc-windows-gnullvm test -p noisy-crap-linux --features wireguard loopback` -> **1 passed, 0 failed**
+4. `cargo +stable-x86_64-pc-windows-gnullvm test -p noisy-crap-vps-stripper` -> **2 passed, 0 failed** *(includes 1 non-loopback + 1 loopback)*
 5. `cargo +stable-x86_64-pc-windows-gnullvm check --target x86_64-unknown-linux-gnu --no-default-features --tests --bins -p noisy-crap-ipc -p noisy-crap-core -p noisy-crap-linux -p noisy-crap-daemon` -> **exit 0, 0 warnings**
 
 | Crate / Test Target | Suite Scope | Passed | Failed |
 |---|---|---:|---:|
 | `noisy-crap-core` (`lib.rs`) | Trait object `Send + Sync` guarantees (`EmShield`, `RfController`, `TrafficMorpher`, `BluetoothGuard`, `WindowWatcher`) | 1 | 0 |
-| `noisy-crap-ipc` (`lib.rs`) | Envelope serde roundtrip, frame size/version guards, Mode A ChaCha20 chaff buckets (`512B`/`1400B`), IPv4+UDP checksums | 6 | 0 |
-| `noisy-crap-daemon` (unit tests) | Level 0/1/2 FSM transitions, RSSI stepping, encryption alerts, `/proc` parsers, `ConfigStore` roundtrip, WireGuard secret separation, Named Pipe smoke | 8 | 0 |
+| `noisy-crap-ipc` (`lib.rs`) | Envelope serde roundtrip, frame size/version guards, `AppConfig::sanitize()`, Mode A ChaCha20 chaff buckets (`512B`/`1360B`), IPv4+UDP checksums & fragment/port guards | 7 | 0 |
+| `noisy-crap-daemon` (unit tests) | Level 0/1/2 FSM transitions, headroom RSSI stepping & MCS/retry guards, encryption alerts, `/proc` parsers, atomic `ConfigStore` roundtrip, canonical WireGuard `.conf` validation & secret separation, Named Pipe smoke | 8 | 0 |
 | `noisy-crap-daemon` (`tests/e2e_levels.rs`) | Full Named Pipe lifecycle (Levels 0→1→2→0) + Bluetooth idle auto-sleep reconciliation | 2 | 0 |
 | `noisy-crap-daemon` (`tests/ultimate_verification.rs`) | Exhaustive Named Pipe IPC matrix across all config structs, Mode A/B traffic, secret non-leakage check, malformed `.conf` resilience, restart persistence | 2 | 0 |
-| `noisy-crap-win` (`lib.rs`) | Live D3D11 HLSL compile & overlay lifecycle, CSPRNG DRAM/L3 bus masking, `wlanapi.dll` live poll, WinRT Bluetooth radio smoke & pairing re-cloak, RFC 7685 TLS padding, Mode B decoy cap, **+ live BoringTun UDP loopback** | 12 | 0 |
+| `noisy-crap-win` (`lib.rs`) | Live D3D11 HLSL compile & overlay lifecycle, CSPRNG DRAM/L3 bus masking, `wlanapi.dll` live poll, WinRT Bluetooth radio smoke & pairing re-cloak, RFC 7685 TLS codec & TCP segmentation, Mode B decoy cap, **+ live BoringTun UDP loopback** | 12 | 0 |
 | `noisy-crap-linux` (`lib.rs`) | GLSL ES 3.00 shaders & layer margins, `nl80211` Netlink codecs, X11/Hyprland/Sway/i3 window parsers, BlueZ HCI/KNOB codecs, `tun`/`NFQUEUE` binary codecs, Mode B decoy/TLS checks, **+ live BoringTun UDP loopback** | 13 | 0 |
 | `noisy-crap-vps-stripper` (`main.rs`) | Keypair generator formatting & **live WireGuard UDP chaff-stripping loopback** | 2 | 0 |
-| **Total Verified** | **Full Rust Workspace (Windows + Linux cross-target)** | **46** | **0** |
+| **Total Verified** | **Full Rust Workspace (Windows + Linux cross-target, unique tests)** | **47** | **0** |
 
 ---
 
@@ -72,21 +72,21 @@ Measured on this Windows host (`12` logical CPUs, steady-state `2500 ms` windows
 
 | Security Level | Target CPU | Measured CPU | Measured RAM | Subsystems Active During Window | Verdict |
 |---|---:|---:|---:|---|---|
-| **Level 0 (Dormant)** | `< 0.5%` | **0.154%** | **14.36 MB** | Policy engine + Window Watcher (`Overlay=false`, `BusMasking=false`, `Chaff=0`) | **PASS** |
-| **Level 1 (Public Shield)** | `~1.0%` | **0.000%** | **14.48 MB** | Active RF/BT hardening polling (`Overlay=false`, `BusMasking=false`, `Chaff=0`) | **PASS** |
-| **Level 2 (Phantom Mode)** | `< 10.0%` | **0.717%** | **78.36 MB** | Full D3D11 Soft TEMPEST (**144.6 FPS**) + Bus Masking (**0.25% worker**) + Mode B Decoy (**87 bursts**) | **PASS** |
+| **Level 0 (Dormant)** | `< 0.5%` | **0.000%** | **12.87 MB** | Policy engine + Window Watcher (`Overlay=false`, `BusMasking=false`, `Chaff=0`) | **PASS** |
+| **Level 1 (Public Shield)** | `~1.0%` | **0.103%** | **13.03 MB** | Active RF/BT hardening polling (`Overlay=false`, `BusMasking=false`, `Chaff=0`) | **PASS** |
+| **Level 2 (Phantom Mode)** | `< 10.0%` | **1.593%** | **76.34 MB** | Full D3D11 Soft TEMPEST (**107.9 FPS**) + Bus Masking (**0.25% worker**) + Mode B Decoy (**85 bursts**) | **PASS** |
 
 **Core Engine Micro-Benchmarks (`10,000` iterations each):**
 
 | Operation (`10,000` iterations) | Total Time | Per-Operation Latency |
 |---|---:|---:|
-| Mode A Chaff Encode + Decode (`512B`/`1400B` ChaCha20 buckets) | `2.96 ms` | **`0.30 us/op`** |
-| Mode B RFC 7685 TLS `ClientHello` Padding (`512B`, IPv4/TCP checksum) | `2.43 ms` | **`0.24 us/op`** |
-| IPC Length-Prefixed Envelope Encode + Decode | `6.13 ms` | **`0.61 us/op`** |
+| Mode A Chaff Encode + Decode (`512B`/`1360B` ChaCha20 buckets) | `4.45 ms` | **`0.45 us/op`** |
+| Mode B RFC 7685 TLS `ClientHello` Padding (`512B`, IPv4/TCP checksum) | `2.08 ms` | **`0.21 us/op`** |
+| IPC Length-Prefixed Envelope Encode + Decode | `7.22 ms` | **`0.72 us/op`** |
 
 ---
 
-## 5. Built Windows Release Artifacts & SHA-256 Checksums
+## 5. Initial Release 1 Packaged Binary Checksums (Pre-Audit Snapshot)
 
 | Artifact Path | Size (bytes) | SHA-256 |
 |---|---:|---|

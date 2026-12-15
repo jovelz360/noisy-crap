@@ -132,9 +132,8 @@ impl RfController for LinuxRfController {
 
     async fn set_band_preference(&self, pref: WifiBandPreference) -> PlatformResult<()> {
         let hardware_mutations = {
-            let mut guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap();
             debug!(?pref, "LinuxRfController::set_band_preference");
-            guard.metrics.band_preference = pref;
             guard.hardware_mutations_enabled
         };
 
@@ -149,6 +148,7 @@ impl RfController for LinuxRfController {
         #[cfg(not(target_os = "linux"))]
         let _ = hardware_mutations;
 
+        self.state.lock().unwrap().metrics.band_preference = pref;
         Ok(())
     }
 
@@ -165,9 +165,8 @@ impl RfController for LinuxRfController {
         };
 
         let hardware_mutations = {
-            let mut guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap();
             debug!(dbm, ?step, "LinuxRfController::set_tx_power");
-            guard.metrics.tx_power = next.clone();
             guard.hardware_mutations_enabled
         };
 
@@ -180,14 +179,14 @@ impl RfController for LinuxRfController {
         #[cfg(not(target_os = "linux"))]
         let _ = hardware_mutations;
 
+        self.state.lock().unwrap().metrics.tx_power = next.clone();
         Ok(next)
     }
 
     async fn set_probe_suppression(&self, enabled: bool) -> PlatformResult<()> {
         let hardware_mutations = {
-            let mut guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap();
             debug!(enabled, "LinuxRfController::set_probe_suppression");
-            guard.metrics.probe_suppression_active = enabled;
             guard.hardware_mutations_enabled
         };
 
@@ -202,15 +201,15 @@ impl RfController for LinuxRfController {
         #[cfg(not(target_os = "linux"))]
         let _ = hardware_mutations;
 
+        self.state.lock().unwrap().metrics.probe_suppression_active = enabled;
         info!(enabled, "updated Linux Wi-Fi probe suppression");
         Ok(())
     }
 
     async fn set_mac_randomization(&self, enabled: bool) -> PlatformResult<()> {
         let hardware_mutations = {
-            let mut guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap();
             debug!(enabled, "LinuxRfController::set_mac_randomization");
-            guard.metrics.mac_randomization_active = enabled;
             guard.hardware_mutations_enabled
         };
 
@@ -225,14 +224,14 @@ impl RfController for LinuxRfController {
         #[cfg(not(target_os = "linux"))]
         let _ = hardware_mutations;
 
+        self.state.lock().unwrap().metrics.mac_randomization_active = enabled;
         Ok(())
     }
 
     async fn set_rts_threshold(&self, threshold_bytes: Option<u32>) -> PlatformResult<()> {
         let hardware_mutations = {
-            let mut guard = self.state.lock().unwrap();
+            let guard = self.state.lock().unwrap();
             debug!(?threshold_bytes, "LinuxRfController::set_rts_threshold");
-            guard.metrics.rts_cts_active = threshold_bytes.is_some();
             guard.hardware_mutations_enabled
         };
 
@@ -247,6 +246,7 @@ impl RfController for LinuxRfController {
         #[cfg(not(target_os = "linux"))]
         let _ = hardware_mutations;
 
+        self.state.lock().unwrap().metrics.rts_cts_active = threshold_bytes.is_some();
         Ok(())
     }
 

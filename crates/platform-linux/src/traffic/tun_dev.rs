@@ -68,7 +68,7 @@ pub mod live {
                 .args(["addr", "replace", client_cidr, "dev", &actual_name])
                 .output();
             let _ = Command::new("ip")
-                .args(["link", "set", "dev", &actual_name, "mtu", "1420", "up"])
+                .args(["link", "set", "dev", &actual_name, "mtu", "1350", "up"])
                 .output();
 
             Ok(Self {
