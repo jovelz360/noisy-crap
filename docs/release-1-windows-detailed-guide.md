@@ -115,8 +115,8 @@ stateDiagram-v2
 ```
 
 1. **Level 0 (Dormant):** Probe suppression enabled, Bluetooth non-discoverable cloak enforced (and idle sleep once `idle_seconds >= idle_timeout_secs` with 0 connections), Wi-Fi encryption policy audited (`WIFI_OPEN_NETWORK`, `WIFI_WEP_DEPRECATED`, `WIFI_WPA_TKIP_WEAK`). Emits `0.000%` measured steady-state CPU.
-2. **Level 1 (Public Shield):** Adds per-session MAC randomization and dynamic RSSI-guided TX power stepping via `select_tx_power_step()`:
-   - `packet_loss > 2.0%` or `rssi < rssi_floor_dbm` (default `-72 dBm`) → `PowerStep::Highest` (100%)
+2. **Level 1 (Public Shield):** Adds per-session MAC randomization, automatic **256-byte RTS/CTS** hidden-node protection, and MCS-locked, retry-guarded dynamic TX power stepping via `select_tx_power_step_guarded()`:
+   - Snaps immediately to `PowerStep::Highest` (100%) and disarms RTS/CTS whenever `packet_loss > 2.0%`, `tx_retry_percent > 5.0%`, `rssi < rssi_floor_dbm` (default `-72 dBm`), PHY bitrate drops `< 54 Mbps`, or PHY bitrate drops `>= 25%` below link baseline (preventing `1/2`-FEC low-MCS downshifts).
    - `rssi >= -48 dBm` → `PowerStep::Lowest` (15%)
    - `rssi >= -56 dBm` → `PowerStep::MediumLow` (35%)
    - `rssi >= -64 dBm` → `PowerStep::Medium` (55%)
@@ -162,8 +162,8 @@ flowchart LR
 ## 5. Pillar 2: Windows RF Footprint Manager & Bluetooth Guard
 
 ### Wi-Fi RF Controller (`crates/platform-win/src/rf_controller.rs`)
-- **Live Telemetry (`wlanapi.dll`):** Dynamically loads `wlanapi.dll` (`WlanOpenHandle`, `WlanEnumInterfaces`, `WlanQueryInterface`) to read current interface GUID, SSID, BSSID, PHY/band (`2.4 GHz` / `5 GHz` / `6 GHz`), link quality (converted to estimated dBm), encryption cipher (`WPA3` / `WPA2-AES` / `WPA-TKIP` / `WEP` / `Open`), background-scan status, and NDIS TX/failed frame deltas for packet loss %.
-- **Driver Power & Band Mutation:** Maps `PowerStep` (`Lowest` 15% .. `Highest` 100%) and `WifiBandPreference` (`2.4 GHz Only`, `5 GHz Only`, `Dual Band`) to Windows NIC registry parameters (`PowerLevel`, `*TransmitPower`, `PreferredBand`, `*BandSelection`) under `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}` plus `WlanSetInterface(..., wlan_intf_opcode_background_scan_enabled, ...)` for background probe suppression and WlanSvc MAC randomization profile controls.
+- **Live Telemetry (`wlanapi.dll`):** Dynamically loads `wlanapi.dll` (`WlanOpenHandle`, `WlanEnumInterfaces`, `WlanQueryInterface`) to read current interface GUID, SSID, BSSID, PHY/band (`2.4 GHz` / `5 GHz` / `6 GHz`), link quality (converted to estimated dBm), live TX PHY rate (`ulTxRate` in Mbps), encryption cipher (`WPA3` / `WPA2-AES` / `WPA-TKIP` / `WEP` / `Open`), background-scan status, and NDIS TX/retry/failure deltas for `tx_retry_percent` and packet loss %.
+- **Driver Power, RTS/CTS & Band Mutation:** Maps `PowerStep` (`Lowest` 15% .. `Highest` 100%), RTS/CTS threshold (`256 B` when trimmed vs `2347 B`), and `WifiBandPreference` (`2.4 GHz Only`, `5 GHz Only`, `Dual Band`) to Windows NIC registry parameters (`TxPowerLevel`/`TransmitPower`, `RTSThreshold`/`RtsThreshold`, `PreferredBand`/`BandPreference`) under `HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}` plus `WlanSetInterface(..., wlan_intf_opcode_background_scan_enabled, ...)` for background probe suppression and `WlanSvc` `RandomMacState` controls.
 - **Capability Honesty:** Returns `PlatformError::UnsupportedCapability` if a caller requests `TxPowerTarget::ExactDbm` on Windows (reserved for Release 2 Linux `nl80211`).
 
 ### Bluetooth Zero-Leakage Guard (`crates/platform-win/src/bluetooth_guard.rs`)
@@ -240,7 +240,9 @@ flowchart TB
 
 ## 9. Honest Physical & Driver Limits (Windows vs. Release 2 Linux)
 
-- When physically distant from a router, dynamic RSSI feedback intentionally raises TX power back to `Highest` (`100%`) so connectivity does not drop.
+- When physically distant from a router—or if MAC TX retries exceed `5%` or PHY bitrate drops due to MCS downshifting—dynamic TX control intentionally snaps back to `Highest` (`100%`) so connectivity never stalls and low-order `1/2`-FEC encodings do not widen decode range.
+- **High-Gain Directional Antennas:** Software TX trimming weakens casual/omnidirectional spillover, not interception by an attacker with a `+14` to `+24 dBi` directional antenna.
+- **Uplink vs. Downlink Asymmetry:** Client software only controls **uplink** (laptop → AP) TX power; third-party APs still transmit **downlink** traffic at full `20–23 dBm`. Current Mode A morphs uplink traffic to the VPS, with bidirectional VPS→client downlink chaffing/padding planned next.
 - Motherboard trace shielding and DDR signaling differ across laptops; bus masking elevates localized EM floor opportunistically rather than acting as hardware TEMPEST certification.
 - Without a Mode A VPS peer, Mode B Serverless padding protects individual handshake/record sizes and local burst timing, not destination IPs or bulk transfer sizes.
-- Consumer Windows Wi-Fi miniport drivers restrict transmit control to coarse percentage steps (`PowerStep`), whereas **Release 2 (Linux)** unlocks exact mW/dBm scaling via `nl80211`, strict channel/band locking, raw BlueZ HCI policies, Wayland/X11 GLSL shaders, and kernel `tun`/`NFQUEUE` + eBPF pipelines.
+- Consumer Windows Wi-Fi miniport drivers restrict transmit control to coarse percentage steps (`PowerStep`), whereas **Release 2 (Linux)** unlocks exact mW/dBm scaling (`8..=20 dBm` guarded floor) + hardware `NL80211_ATTR_WIPHY_RTS_THRESHOLD` (`256 B`) via `nl80211`, strict channel/band locking, raw BlueZ HCI policies, Wayland/X11 GLSL shaders, and kernel `tun`/`NFQUEUE` pipelines.

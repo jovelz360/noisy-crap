@@ -67,10 +67,11 @@ Instead of physically shielding a screen, this layer destroys the frame-to-frame
 
 ### 4.2 Dynamic RF Bubble and Band Control
 
-Instead of blinding receivers across the street, Zero-Silhouette pulls your radio footprint back to the desk. In free space, received signal power falls roughly with the square of distance ($P_r \propto P_t / d^2$). Stepping transmit power down from **20 dBm (100 mW)** to **5 dBm (3.1 mW)** cuts radiated energy by **~97%**, shrinking open-air sniffing reach by **more than 5×** while extending laptop battery life.
+Instead of blinding receivers across the street, Zero-Silhouette trims client **uplink** transmit power conservatively while protecting Wi-Fi modulation efficiency and shared channel fairness:
 
-- **Closed-Loop Safety Guard:** The daemon continuously polls Access Point RSSI and TX failure deltas. As long as packet loss stays `<= 2.0%` and signal stays comfortably above a user-tunable RSSI floor (default `-72 dBm`), TX power steps down automatically—all the way to `Lowest` when signal is strong (`>= -48 dBm` on Windows coarse steps, or `1 dBm` on Linux `nl80211` when RSSI headroom exceeds 28 dB). The moment packet loss rises above `2.0%` or signal drops near the floor, the controller immediately snaps power back up so your connection never stalls.
-- **Band Locking, Probe Suppression & MAC Privacy:** Users can restrict Wi-Fi to **2.4 GHz Only**, **5 GHz Only**, or **Dual Band**, suppress noisy background SSID scans (`WlanSetInterface` on Windows; `NL80211_CMD_STOP_SCHED_SCAN` + `wpa_cli` on Linux), randomize session MAC addresses, and receive alerts if they join Open, WEP, or WPA-TKIP networks.
+- **MCS-Locked, Retry-Guarded TX Scaling:** The daemon continuously polls Access Point RSSI, live TX PHY bitrate (`ulTxRate` on Windows; `NL80211_STA_INFO_TX_BITRATE` on Linux), MAC TX retry deltas (`ullRetryCount` / `TX_RETRIES`), and packet loss (`<= 2.0%`). Because naive power cuts force rate-control algorithms to downshift into low-order `1/2`-FEC encodings (`BPSK`/`QPSK`) that consume excessive airtime and are decodable at *lower* SNR, Zero-Silhouette enforces an **`8 dBm` conservative floor** (`8–20 dBm` on Linux `nl80211`) and immediately snaps power back to maximum if PHY bitrate drops `>= 25%` below link baseline, falls below `54 Mbps`, or TX retries exceed `5.0%`.
+- **Automatic Hidden-Node RTS/CTS Protection:** While dynamic uplink trimming is active below full power, the controller arms a **`256`-byte RTS/CTS threshold** (`NL80211_ATTR_WIPHY_RTS_THRESHOLD` on Linux; NDIS `RTSThreshold` on Windows) so the Access Point broadcasts full-power `CTS` frame reservations to all nearby clients, mitigating hidden-node collisions before restoring default RTS/CTS when idle.
+- **Band Locking, Probe Suppression & MAC Privacy:** Users can restrict Wi-Fi to **2.4 GHz Only**, **5 GHz Only** (gaining higher natural wall attenuation without harming MCS near the router), or **Dual Band**, suppress noisy background SSID scans (`WlanSetInterface` / `NL80211_CMD_STOP_SCHED_SCAN`), randomize session MAC addresses, and receive alerts if they join Open, WEP, or WPA-TKIP networks.
 
 ### 4.3 Optional Dual-Mode Traffic Morphing
 
@@ -107,7 +108,7 @@ Splitting hardware drivers cleanly across **Release 1 (`v0.1.0` Windows)** and *
 | **Window Watcher** | Win32 `GetForegroundWindow` + `GetWindowRect` (250 ms watch) | Hyprland IPC (`j/activewindow`), Sway/i3 binary `i3-ipc` (`GET_TREE`), KDE `kdotool`/XWayland, X11 (`xprop`/`xwininfo`) + `/proc/<pid>` |
 | **EM Display Overlay** | Direct3D 11 + HLSL (`soft_tempest.hlsl`) click-through swapchain | GLSL `#version 300 es` (`soft_tempest.{vert,frag}.glsl`), X11+XFixes/EGL & Wayland `zwlr_layer_shell_v1` margins |
 | **Bus Masking** | 16 MiB `ChaCha20` bursts (`THREAD_PRIORITY_BELOW_NORMAL`) | Same 16 MiB arena + `sched_setaffinity`, `SCHED_BATCH`, nice +15, `madvise` |
-| **Wi-Fi Control** | Coarse `PowerStep` & band pref via `wlanapi.dll` + NDIS/WlanSvc registry | Direct `AF_NETLINK` `nl80211` exact dBm (`1..=20 dBm` mBm), `STOP_SCHED_SCAN`, `wpa_cli` band/MAC |
+| **Wi-Fi Control** | Coarse `PowerStep`, `ulTxRate`/retry polling, & RTS/band pref via `wlanapi.dll` + NDIS/WlanSvc | Direct `AF_NETLINK` `nl80211` MCS-guarded `8..=20 dBm`, `256 B` RTS/CTS, `TX_BITRATE`/`TX_RETRIES`, `STOP_SCHED_SCAN`, `wpa_cli` |
 | **Bluetooth Guard** | Win32 BT + WinRT `Radio` sleep + `BTHPORT` KNOB registry | BlueZ D-Bus + raw `AF_BLUETOOTH` HCI `Write_Scan_Enable` (`0x0C1A`) + `btmgmt sc only` |
 | **Traffic Morphing** | `wintun` + `boringtun` (Mode A); `WinDivert` TLS/decoy (Mode B) | `/dev/net/tun` + `boringtun` (Mode A); `nftables` `bypass` + `NFQUEUE` TLS/decoy (Mode B) |
 | **Installers** | NSIS (`3.38 MiB`) & WiX MSI (`5.22 MiB`) with bundled daemon sidecar | Debian `.deb` (embedding `systemd` unit) & `.AppImage` + `build-release.sh` |
@@ -132,11 +133,11 @@ Steady-state profiling on a 12-logical-CPU Windows machine (`noisy-crap-bench --
 
 Zero-Silhouette can be tested hands-on with inexpensive gear: an RTL-SDR 1–3 meters away to compare display-harmonic SNR before and after activating Level 2; a second laptop in monitor mode walking outward to chart Wi-Fi RSSI shrinkage as TX power drops; and a packet-capture website-fingerprinting classifier comparing raw vs. Mode A/B streams.
 
-At the same time, software-only defense has honest physical and platform boundaries:
-- **Distance Wins Over Bubble Shrinking:** When you sit far from an Access Point, the closed-loop controller must turn TX power back up to avoid packet loss, naturally widening your RF bubble.
-- **Hardware-Dependent Bus Radiation:** DRAM traces, board shielding, and VRM noise vary wildly across laptop models; bus masking raises the short-range noise floor opportunistically rather than guaranteeing TEMPEST compliance.
-- **Serverless Mode Leaves Metadata Intact:** Without a Mode A WireGuard VPS peer, Mode B TLS padding and local decoy bursts cannot hide destination IP addresses, DNS destinations outside the tunnel, or large sustained upload volumes.
-- **OS Driver Granularity:** Consumer Windows Wi-Fi miniport drivers generally expose coarse percentage steps rather than milliwatt sliders, making Release 2 Linux (`nl80211`) much stronger for fine-grained RF management.
+At the same time, software-only defense has honest RF, physical, and platform boundaries:
+- **MCS Downshifting & Airtime Guardrails:** Aggressive TX power cuts force 802.11 rate control into slower, lower-order encodings (`BPSK`/`QPSK` `1/2` FEC) that hog shared channel airtime and decode cleanly at much lower SNR. Zero-Silhouette mitigates this via MCS-bitrate locking, MAC TX-retry guardrails (`<= 5%`), `256 B` RTS/CTS collision protection, and an `8 dBm` floor—and recommends **5 GHz Only** in public venues for cleaner room isolation.
+- **High-Gain Directional Antennas Defeat TX Trimming:** A `6–12 dB` TX power reduction targets casual omnidirectional spillover, **not** an attacker using a `+14` to `+24 dBi` directional Yagi or parabolic dish. When targeted by high-gain antennas, defense relies on encryption, MAC/probe hardening, Pillar 1 EM shielding, and Pillar 3 Traffic Morphing rather than link-budget shrinkage.
+- **Uplink vs. Downlink Asymmetry:** Client software only controls **uplink** (laptop → AP) TX power; public Access Points continue transmitting **downlink** responses (which account for most web bytes) at full `20–23 dBm`. Current Mode A (`noisy-crap-vps-stripper`) flattens **uplink** traffic; extending Mode A to **bidirectional** VPS→client chaffing and bucket padding is the planned architectural evolution to cover downlink bursts.
+- **Distance & Hardware Variance:** Far from an Access Point, the controller restores full TX power so packets do not stall. DRAM trace routing also varies across laptop models, making bus masking an opportunistic noise-floor booster rather than a certified Faraday cage, and Mode B serverless padding leaves destination IP addresses visible without a VPS peer.
 
 ---
 

@@ -145,6 +145,9 @@ export interface WifiMetrics {
   tx_power: TxPowerState;
   probe_suppression_active: boolean;
   mac_randomization_active: boolean;
+  tx_bitrate_mbps?: number | null;
+  tx_retry_percent?: number;
+  rts_cts_active?: boolean;
 }
 
 export interface EmShieldStatus {

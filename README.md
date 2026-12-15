@@ -64,12 +64,13 @@ Zero-Silhouette replaces jamming with four purely software-defined defensive lay
   - **Edge Softening Filter:** Bounded micro-low-pass spatial softening (`<= 0.035` premultiplied alpha) on sharp high-contrast text transitions to attenuate VHF/UHF display-cable harmonics.
 - **Reverse-AirHopper Bus Masking [4] (Optional Toggle):** A parked (`Condvar` 0% CPU when idle) background thread executes cryptographically randomized 64-byte cache-line DRAM/L3 bursts during Level 2 to elevate the localized 1–3 m VHF/UHF motherboard noise floor legally using standard CPU/memory operations.
 
-### 4.2 Dynamic RF Bubble & Band Control
-- Continuously monitors AP RSSI, link quality, encryption suite, and packet-loss delta, stepping Wi-Fi transmit power down to the lowest stable setting. Stepping TX power from **20 dBm (100 mW)** down to **5 dBm (3.1 mW)** cuts radiated RF energy by **~97%**, shrinking open-air sniffing radius by **more than 5×** while saving battery.
-- Supports user locking to **2.4 GHz Only**, **5 GHz Only**, or **Dual Band**, suppresses background SSID probe scanning, and enables per-session MAC randomization.
+### 4.2 Dynamic RF Bubble and Band Control
+- **MCS-Locked, Retry-Guarded Uplink Trimming:** Continuously polls AP RSSI, link quality, live TX PHY bitrate (MCS proxy via `wlanapi.dll` `ulTxRate` / `nl80211` `TX_BITRATE`), packet-loss delta, and MAC TX retry ratio (`TX_RETRIES`), trimming **uplink** Wi-Fi transmit power with a conservative **`8 dBm` minimum floor** (`8–20 dBm` on Linux `nl80211`, coarse NDIS steps on Windows) **only** while high-order QAM throughput stays intact (`>= 54 Mbps`, `< 25%` drop below baseline) and retries remain `<= 5.0%`. This avoids downshifting to low-MCS `1/2`-FEC rates (`BPSK`/`QPSK`), which consume far more shared airtime and remain decodable from longer distances.
+- **Hidden-Node RTS/CTS Protection:** Whenever dynamic TX trimming is active, the daemon automatically arms a **`256`-byte RTS/CTS threshold** (`NL80211_ATTR_WIPHY_RTS_THRESHOLD` on Linux, best-effort NDIS `RTSThreshold` on Windows) so the Access Point broadcasts full-power `CTS` clearance to neighboring stations before uplink frames, then restores default RTS/CTS on return to Level 0 or full power.
+- **Band Locking & Identity Hardening:** Supports user locking to **2.4 GHz Only**, **5 GHz Only** (which naturally attenuates faster through walls without forcing low MCS nearby), or **Dual Band**, suppresses background SSID probe scanning, and enables per-session MAC randomization.
 
 ### 4.3 Optional Dual-Mode Traffic Morphing
-- **Mode A — VPS Peer Mode (Full Synchronized Chaffing):** Routes traffic through a local TUN interface (`wintun` on Windows) and userspace WireGuard (`boringtun`) to a user-owned VPS running `noisy-crap-vps-stripper`. Real packets are framed with a `0x5A` header and padded into fixed size buckets (default `[512, 1400]` B), with adaptive CSPRNG chaff injected in idle gaps [5] and silently stripped by the VPS peer.
+- **Mode A — VPS Peer Mode (Full Synchronized Chaffing):** Routes traffic through a local TUN interface (`wintun` on Windows, `/dev/net/tun` on Linux) and userspace WireGuard (`boringtun`) to a user-owned VPS running `noisy-crap-vps-stripper`. Real uplink packets are framed with a `0x5A` header and padded into fixed size buckets (default `[512, 1400]` B), with adaptive CSPRNG chaff injected in idle gaps [5] and silently stripped by the VPS peer. *(Bidirectional downlink chaffing from VPS → client daemon is the planned extension for AP→client traffic-analysis defense; see Section 7.)*
 - **Mode B — Serverless Mode (No VPS Required):** Provides two selectable local defenses: **RFC 7685 TLS Record Padding** + uniform segmentation via `WinDivert`, and bandwidth-capped **Local Decoy Noise** timed asynchronously around user activity.
 
 ### 4.4 Bluetooth Zero-Leakage Gating
@@ -98,7 +99,7 @@ All OS-specific logic is isolated behind shared Rust traits (`EmShield`, `RfCont
 | Module | Release 1: Windows (`v0.1.0` — Implemented) | Release 2: Linux (Implemented) |
 | --- | --- | --- |
 | **EM Display Overlay** | Direct3D 11 HLSL click-through overlay (`WS_EX_LAYERED \| WS_EX_TRANSPARENT \| WS_EX_TOPMOST`) | GLSL `#version 300 es` via X11+XFixes/EGL & Wayland `zwlr_layer_shell_v1` |
-| **Wi-Fi TX & Band** | Coarse driver steps & band preference via `wlanapi.dll` + NDIS/WlanSvc registry | Exact dBm TX control (`1..=20 dBm`), scan suppression, band locking & MAC randomization via direct `nl80211` Netlink |
+| **Wi-Fi TX & Band** | Coarse driver steps, `ulTxRate`/retry telemetry, & band/RTS pref via `wlanapi.dll` + NDIS registry | Exact dBm (`8..=20 dBm` policy floor), `256 B` RTS/CTS hidden-node guard, `TX_BITRATE`/`TX_RETRIES`, `STOP_SCHED_SCAN`, & `wpa_cli` via `nl80211` |
 | **Traffic Morphing** | `wintun` + `boringtun` (VPS Mode); `WinDivert` (Serverless Mode) | Native `/dev/net/tun` (`TUNSETIFF`) + `boringtun` (VPS Mode); `nftables` + `NFQUEUE` + decoy noise (Serverless Mode) |
 | **Bluetooth Guard** | Win32 Bluetooth + WinRT `Radio` APIs + `BTHPORT` KNOB hardening | BlueZ D-Bus + raw `AF_BLUETOOTH` HCI `Write_Scan_Enable` + KNOB `btmgmt sc only` & idle `rfkill` |
 
@@ -106,12 +107,12 @@ All OS-specific logic is isolated behind shared Rust traits (`EmShield`, `RfCont
 
 ## 7. Evaluation & Honest Physical Limits
 
-- **Empirical Verification:** Display harmonic attenuation under Level 2 can be inspected with a budget RTL-SDR at 1–3 m; RF bubble shrinkage can be verified with a second laptop in monitor mode; traffic flattening can be tested against website-fingerprinting classifiers.
+- **Empirical Verification:** Display harmonic attenuation under Level 2 can be inspected with a budget RTL-SDR at 1–3 m; uplink RF power stepping, MCS stability, and retry ratios can be verified against a second laptop in monitor mode; traffic flattening can be tested against website-fingerprinting classifiers.
 - **Physical Boundaries:**
-  - When far from an Access Point, dynamic TX stepping must raise power back up to keep packet loss low, widening the RF bubble.
-  - Motherboard EMI coupling varies across laptop PCBs; DRAM/L3 bus masking serves as an opportunistic noise-floor booster rather than a hardware Faraday cage.
-  - Without a Mode A VPS peer, serverless TLS padding cannot conceal destination IP addresses or sustained high-volume uploads.
-  - Windows consumer WLAN miniport drivers expose only coarse power-level steps, making Release 2 Linux (`nl80211`) the stronger platform for exact dBm TX control.
+  - **MCS Downshifting & Airtime Guardrail:** Reducing TX power too aggressively forces rate-control algorithms into lower MCS indices (`BPSK`/`QPSK` with `1/2` FEC), inflating shared channel airtime and allowing weak frames to be decoded at *greater* range. Zero-Silhouette counters this by locking TX trim against live PHY bitrate drops and MAC TX retry spikes (`> 5%`) and enforcing an `8 dBm` conservative floor, preferring `5 GHz Only` wall attenuation over ultra-low mW settings.
+  - **High-Gain Directional Antennas:** Software TX trimming (`6–12 dB`) reduces casual/omnidirectional room spillover and battery draw, **not** interception by a targeted attacker aiming a `+14` to `+24 dBi` Yagi or parabolic dish. Against high-gain capture, real protection comes from strong link encryption, MAC/probe hardening, Pillar 1 EM shielding, and Pillar 3 Traffic Morphing.
+  - **Uplink-Only TX vs. AP Downlink Asymmetry:** Any client-side tool controls only **uplink** (laptop → AP) transmit power; third-party Access Points continue broadcasting **downlink** traffic (typically the majority of web bytes) at `20–23 dBm`. Current Mode A (`noisy-crap-vps-stripper`) morphs client→VPS **uplink** traffic; extending Mode A to **bidirectional** VPS→client chaffing/padding is the next architectural upgrade for full downlink metadata defense.
+  - **Distance & Hardware Bounds:** Far from an Access Point, the closed-loop controller intentionally snaps TX power back to maximum so connectivity never stalls. Motherboard EMI coupling also varies across laptop PCBs, making DRAM/L3 bus masking an opportunistic short-range noise-floor booster rather than a hardware Faraday cage, while Mode B Serverless padding cannot conceal destination IP addresses without a VPS peer.
 
 ---
 

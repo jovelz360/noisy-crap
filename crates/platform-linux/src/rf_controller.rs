@@ -18,6 +18,7 @@ use crate::nl80211::{
 struct PrevCounters {
     tx: u32,
     failed: u32,
+    retries: u32,
     initialized: bool,
 }
 
@@ -104,12 +105,26 @@ impl RfController for LinuxRfController {
                         tx,
                         fail,
                     );
+                    if let Some(retries) = snap.tx_retries {
+                        guard.metrics.tx_retry_percent = compute_packet_loss_percent(
+                            guard.prev_counters.tx,
+                            guard.prev_counters.retries,
+                            tx,
+                            retries,
+                        );
+                    }
                 }
                 guard.prev_counters = PrevCounters {
                     tx,
                     failed: fail,
+                    retries: snap.tx_retries.unwrap_or(guard.prev_counters.retries),
                     initialized: true,
                 };
+            }
+            if snap.tx_bitrate_mbps.is_some() {
+                guard.metrics.tx_bitrate_mbps = snap.tx_bitrate_mbps;
+            } else if !snap.connected {
+                guard.metrics.tx_bitrate_mbps = None;
             }
         }
         Ok(guard.metrics.clone())
@@ -206,6 +221,28 @@ impl RfController for LinuxRfController {
             })
             .await
             .map_err(|e| PlatformError::Internal(format!("MAC rand join error: {e}")))??;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = hardware_mutations;
+
+        Ok(())
+    }
+
+    async fn set_rts_threshold(&self, threshold_bytes: Option<u32>) -> PlatformResult<()> {
+        let hardware_mutations = {
+            let mut guard = self.state.lock().unwrap();
+            debug!(?threshold_bytes, "LinuxRfController::set_rts_threshold");
+            guard.metrics.rts_cts_active = threshold_bytes.is_some();
+            guard.hardware_mutations_enabled
+        };
+
+        #[cfg(target_os = "linux")]
+        if hardware_mutations {
+            tokio::task::spawn_blocking(move || {
+                crate::nl80211::live::apply_nl80211_rts_threshold(threshold_bytes)
+            })
+            .await
+            .map_err(|e| PlatformError::Internal(format!("nl80211 RTS join error: {e}")))??;
         }
         #[cfg(not(target_os = "linux"))]
         let _ = hardware_mutations;

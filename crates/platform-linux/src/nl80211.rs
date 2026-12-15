@@ -27,14 +27,21 @@ pub const NL80211_ATTR_WIPHY: u16 = 1;
 pub const NL80211_ATTR_IFINDEX: u16 = 3;
 pub const NL80211_ATTR_WIPHY_FREQ: u16 = 38;
 pub const NL80211_ATTR_STA_INFO: u16 = 21;
+pub const NL80211_ATTR_WIPHY_RTS_THRESHOLD: u16 = 56;
 pub const NL80211_ATTR_WIPHY_TX_POWER_SETTING: u16 = 96;
 pub const NL80211_ATTR_WIPHY_TX_POWER_LEVEL: u16 = 97;
 
 pub const NL80211_TX_POWER_LIMITED: u32 = 1;
+pub const NL80211_RTS_THRESHOLD_DISABLE: u32 = u32::MAX;
 
-pub const NL80211_STA_INFO_TX_PACKETS: u16 = 9;
-pub const NL80211_STA_INFO_TX_FAILED: u16 = 12;
 pub const NL80211_STA_INFO_SIGNAL: u16 = 7;
+pub const NL80211_STA_INFO_TX_BITRATE: u16 = 8;
+pub const NL80211_STA_INFO_TX_PACKETS: u16 = 9;
+pub const NL80211_STA_INFO_TX_RETRIES: u16 = 11;
+pub const NL80211_STA_INFO_TX_FAILED: u16 = 12;
+
+pub const NL80211_RATE_INFO_BITRATE: u16 = 1;
+pub const NL80211_RATE_INFO_BITRATE32: u16 = 5;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetlinkAttr<'a> {
@@ -146,6 +153,31 @@ pub fn build_set_tx_power_mbm_msg(family_id: u16, ifindex: u32, dbm: i32, seq: u
     )
 }
 
+/// Construct `NL80211_CMD_SET_WIPHY` configuring the hardware RTS/CTS threshold in bytes
+/// (`None` restores `NL80211_RTS_THRESHOLD_DISABLE`).
+pub fn build_set_rts_threshold_msg(
+    family_id: u16,
+    ifindex: u32,
+    threshold_bytes: Option<u32>,
+    seq: u32,
+) -> Vec<u8> {
+    let raw_threshold = threshold_bytes.unwrap_or(NL80211_RTS_THRESHOLD_DISABLE);
+    let mut attrs = Vec::new();
+    push_nla(&mut attrs, NL80211_ATTR_IFINDEX, &ifindex.to_le_bytes());
+    push_nla(
+        &mut attrs,
+        NL80211_ATTR_WIPHY_RTS_THRESHOLD,
+        &raw_threshold.to_le_bytes(),
+    );
+    build_genl_message(
+        family_id,
+        NLM_F_REQUEST | NLM_F_ACK,
+        seq,
+        NL80211_CMD_SET_WIPHY,
+        &attrs,
+    )
+}
+
 /// Construct `NL80211_CMD_STOP_SCHED_SCAN` to cancel background scheduled SSID probing on `ifindex`.
 pub fn build_stop_sched_scan_msg(family_id: u16, ifindex: u32, seq: u32) -> Vec<u8> {
     let mut attrs = Vec::new();
@@ -159,15 +191,37 @@ pub fn build_stop_sched_scan_msg(family_id: u16, ifindex: u32, seq: u32) -> Vec<
     )
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct StationSignalStats {
     pub signal_dbm: Option<i32>,
     pub tx_packets: Option<u32>,
+    pub tx_retries: Option<u32>,
     pub tx_failed: Option<u32>,
+    pub tx_bitrate_mbps: Option<f32>,
     pub freq_mhz: Option<u32>,
 }
 
-/// Extract signal RSSI, TX packet counters, and frequency from `NL80211_CMD_NEW_STATION` attributes.
+fn parse_nl80211_rate_info_mbps(rate_attrs: &[u8]) -> Option<f32> {
+    let mut rate_100kbps_u32: Option<u32> = None;
+    let mut rate_100kbps_u16: Option<u16> = None;
+    for r in parse_nla_attributes(rate_attrs) {
+        match r.attr_type {
+            NL80211_RATE_INFO_BITRATE32 if r.payload.len() >= 4 => {
+                rate_100kbps_u32 = Some(u32::from_le_bytes(r.payload[..4].try_into().unwrap()));
+            }
+            NL80211_RATE_INFO_BITRATE if r.payload.len() >= 2 => {
+                rate_100kbps_u16 = Some(u16::from_le_bytes(r.payload[..2].try_into().unwrap()));
+            }
+            _ => {}
+        }
+    }
+    rate_100kbps_u32
+        .or_else(|| rate_100kbps_u16.map(u32::from))
+        .filter(|&v| v > 0)
+        .map(|v| v as f32 / 10.0)
+}
+
+/// Extract signal RSSI, TX counters/retries, TX PHY bitrate, and frequency from `NL80211_CMD_NEW_STATION`.
 pub fn parse_nl80211_station_metrics(genl_attrs: &[u8]) -> StationSignalStats {
     let mut stats = StationSignalStats::default();
     for attr in parse_nla_attributes(genl_attrs) {
@@ -179,8 +233,15 @@ pub fn parse_nl80211_station_metrics(genl_attrs: &[u8]) -> StationSignalStats {
                     NL80211_STA_INFO_SIGNAL if !sta_attr.payload.is_empty() => {
                         stats.signal_dbm = Some((sta_attr.payload[0] as i8) as i32);
                     }
+                    NL80211_STA_INFO_TX_BITRATE => {
+                        stats.tx_bitrate_mbps = parse_nl80211_rate_info_mbps(sta_attr.payload);
+                    }
                     NL80211_STA_INFO_TX_PACKETS if sta_attr.payload.len() >= 4 => {
                         stats.tx_packets =
+                            Some(u32::from_le_bytes(sta_attr.payload[..4].try_into().unwrap()));
+                    }
+                    NL80211_STA_INFO_TX_RETRIES if sta_attr.payload.len() >= 4 => {
+                        stats.tx_retries =
                             Some(u32::from_le_bytes(sta_attr.payload[..4].try_into().unwrap()));
                     }
                     NL80211_STA_INFO_TX_FAILED if sta_attr.payload.len() >= 4 => {
@@ -334,7 +395,9 @@ pub struct LiveLinuxWlanSnapshot {
     pub active_band: WifiBand,
     pub encryption: WifiEncryption,
     pub tx_packets: Option<u32>,
+    pub tx_retries: Option<u32>,
     pub tx_failed: Option<u32>,
+    pub tx_bitrate_mbps: Option<f32>,
 }
 
 impl Default for LiveLinuxWlanSnapshot {
@@ -350,7 +413,9 @@ impl Default for LiveLinuxWlanSnapshot {
             active_band: WifiBand::Unknown,
             encryption: WifiEncryption::Unknown,
             tx_packets: None,
+            tx_retries: None,
             tx_failed: None,
+            tx_bitrate_mbps: None,
         }
     }
 }
@@ -502,6 +567,22 @@ pub mod live {
         Ok(())
     }
 
+    pub fn apply_nl80211_rts_threshold(threshold_bytes: Option<u32>) -> PlatformResult<()> {
+        let Some((iface, ifindex)) = find_primary_wireless_iface() else {
+            return Ok(());
+        };
+        let family_id = resolve_nl80211_family_id()
+            .map_err(|e| PlatformError::DriverRejected(format!("nl80211 resolve failed: {e}")))?;
+        let msg = build_set_rts_threshold_msg(family_id, ifindex, threshold_bytes, 5);
+        send_recv_netlink(&msg).map_err(|e| {
+            PlatformError::PermissionDenied(format!(
+                "nl80211 RTS threshold ({threshold_bytes:?}) on {iface} rejected (requires CAP_NET_ADMIN): {e}"
+            ))
+        })?;
+        info!(%iface, ?threshold_bytes, "updated nl80211 RTS/CTS threshold");
+        Ok(())
+    }
+
     pub fn apply_nl80211_probe_suppression(suppress: bool) -> PlatformResult<()> {
         let Some((iface, ifindex)) = find_primary_wireless_iface() else {
             return Ok(());
@@ -609,7 +690,11 @@ pub mod live {
                         }
                         if sta.tx_packets.is_some() {
                             snap.tx_packets = sta.tx_packets;
+                            snap.tx_retries = sta.tx_retries;
                             snap.tx_failed = sta.tx_failed;
+                        }
+                        if sta.tx_bitrate_mbps.is_some() {
+                            snap.tx_bitrate_mbps = sta.tx_bitrate_mbps;
                         }
                         if snap.active_band == WifiBand::Unknown {
                             if let Some(freq) = sta.freq_mhz {

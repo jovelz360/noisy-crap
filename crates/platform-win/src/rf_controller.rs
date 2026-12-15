@@ -12,6 +12,7 @@ use tracing::{debug, warn};
 struct PrevCounters {
     tx: u64,
     fail: u64,
+    retry: u64,
     initialized: bool,
 }
 
@@ -170,12 +171,26 @@ impl RfController for WinRfController {
                         tx,
                         fail,
                     );
+                    if let Some(retry) = snap.tx_retries {
+                        guard.metrics.tx_retry_percent = compute_tx_retry_percent(
+                            guard.prev_counters.tx,
+                            guard.prev_counters.retry,
+                            tx,
+                            retry,
+                        );
+                    }
                 }
                 guard.prev_counters = PrevCounters {
                     tx,
                     fail,
+                    retry: snap.tx_retries.unwrap_or(guard.prev_counters.retry),
                     initialized: true,
                 };
+            }
+            if snap.tx_bitrate_mbps.is_some() {
+                guard.metrics.tx_bitrate_mbps = snap.tx_bitrate_mbps;
+            } else if !snap.connected {
+                guard.metrics.tx_bitrate_mbps = None;
             }
         }
         Ok(guard.metrics.clone())
@@ -254,6 +269,21 @@ impl RfController for WinRfController {
         Ok(())
     }
 
+    async fn set_rts_threshold(&self, threshold_bytes: Option<u32>) -> PlatformResult<()> {
+        let hardware_mutations = {
+            let mut guard = self.state.lock().unwrap();
+            debug!(?threshold_bytes, "WinRfController::set_rts_threshold");
+            guard.metrics.rts_cts_active = threshold_bytes.is_some();
+            guard.hardware_mutations_enabled
+        };
+
+        if hardware_mutations {
+            let _ = tokio::task::spawn_blocking(move || apply_ndis_rts_threshold(threshold_bytes))
+                .await;
+        }
+        Ok(())
+    }
+
     fn capabilities(&self) -> RfCapabilities {
         RfCapabilities {
             tx_power_granularity: TxPowerGranularity::CoarseSteps,
@@ -281,6 +311,8 @@ pub struct LiveWlanSnapshot {
     pub bg_scan_enabled: Option<bool>,
     pub tx_frames: Option<u64>,
     pub failed_frames: Option<u64>,
+    pub tx_retries: Option<u64>,
+    pub tx_bitrate_mbps: Option<f32>,
 }
 
 #[cfg(target_os = "windows")]
@@ -391,6 +423,7 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
     let mut bssid = None;
     let mut link_quality_percent = None;
     let mut encryption = WifiEncryption::Unknown;
+    let mut tx_bitrate_mbps = None;
 
     unsafe {
         let mut size: u32 = 0;
@@ -425,6 +458,9 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
                 ));
             }
             link_quality_percent = Some(assoc.wlanSignalQuality.min(100) as u8);
+            if assoc.ulTxRate > 0 {
+                tx_bitrate_mbps = Some(assoc.ulTxRate as f32 / 1000.0);
+            }
             encryption = map_auth_cipher_to_encryption(
                 conn.wlanSecurityAttributes.dot11AuthAlgorithm.0,
                 conn.wlanSecurityAttributes.dot11CipherAlgorithm.0,
@@ -492,6 +528,7 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
 
         let mut tx_frames = None;
         let mut failed_frames = None;
+        let mut tx_retries = None;
         let mut stat_size: u32 = 0;
         let mut stat_ptr: *mut c_void = std::ptr::null_mut();
         if WlanQueryInterface(
@@ -512,6 +549,7 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
                 let phy = &stats.PhyCounters[0];
                 tx_frames = Some(phy.ullTransmittedFrameCount);
                 failed_frames = Some(phy.ullFailedCount);
+                tx_retries = Some(phy.ullRetryCount.saturating_add(phy.ullMultipleRetryCount));
             } else {
                 tx_frames = Some(stats.MacUcastCounters.ullTransmittedFrameCount);
                 failed_frames = Some(stats.MacUcastCounters.ullDecryptFailureCount);
@@ -531,6 +569,8 @@ pub fn query_live_wlan_snapshot() -> Option<LiveWlanSnapshot> {
             bg_scan_enabled,
             tx_frames,
             failed_frames,
+            tx_retries,
+            tx_bitrate_mbps,
         })
     }
 }
@@ -861,3 +901,33 @@ fn apply_wlan_mac_randomization(enabled: bool) {
 
 #[cfg(not(target_os = "windows"))]
 fn apply_wlan_mac_randomization(_enabled: bool) {}
+
+pub fn compute_tx_retry_percent(
+    prev_tx: u64,
+    prev_retry: u64,
+    curr_tx: u64,
+    curr_retry: u64,
+) -> f32 {
+    let delta_tx = curr_tx.saturating_sub(prev_tx);
+    let delta_retry = curr_retry.saturating_sub(prev_retry);
+    if delta_tx == 0 {
+        0.0
+    } else {
+        ((delta_retry as f64 / delta_tx as f64) * 100.0).clamp(0.0, 100.0) as f32
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_ndis_rts_threshold(threshold_bytes: Option<u32>) {
+    let Some(guid) = active_wlan_guid() else {
+        return;
+    };
+    let guid_str = format_guid_braced(&guid);
+    if let Some(subkey) = find_ndis_adapter_subkey(&guid_str) {
+        let val = threshold_bytes.unwrap_or(2347).to_string();
+        write_reg_sz_if_param_exists(&subkey, &["RTSThreshold", "RtsThreshold"], &val);
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn apply_ndis_rts_threshold(_threshold_bytes: Option<u32>) {}

@@ -23,5 +23,10 @@ pub trait RfController: Send + Sync {
     /// Enable/disable per-session MAC address & IE randomization.
     async fn set_mac_randomization(&self, enabled: bool) -> PlatformResult<()>;
 
+    /// Configure RTS/CTS threshold in bytes to prevent hidden-node collisions while TX power is trimmed (`None` disables/restores default).
+    async fn set_rts_threshold(&self, _threshold_bytes: Option<u32>) -> PlatformResult<()> {
+        Ok(())
+    }
+
     fn capabilities(&self) -> RfCapabilities;
 }

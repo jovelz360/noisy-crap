@@ -80,6 +80,15 @@ pub struct WifiMetrics {
     pub tx_power: TxPowerState,
     pub probe_suppression_active: bool,
     pub mac_randomization_active: bool,
+    /// Live uplink PHY bitrate (Mbps) used as an MCS downshift guardrail.
+    #[serde(default)]
+    pub tx_bitrate_mbps: Option<f32>,
+    /// MAC-layer TX frame retry ratio (%) indicating hidden-node contention or low SNR.
+    #[serde(default)]
+    pub tx_retry_percent: f32,
+    /// Whether RTS/CTS hidden-node protection is armed while TX power is trimmed.
+    #[serde(default)]
+    pub rts_cts_active: bool,
 }
 
 impl Default for WifiMetrics {
@@ -98,6 +107,9 @@ impl Default for WifiMetrics {
             tx_power: TxPowerState::default(),
             probe_suppression_active: false,
             mac_randomization_active: false,
+            tx_bitrate_mbps: None,
+            tx_retry_percent: 0.0,
+            rts_cts_active: false,
         }
     }
 }

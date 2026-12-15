@@ -80,6 +80,9 @@ const FALLBACK_TELEMETRY: TelemetrySnapshot = {
     tx_power: { step: "highest", exact_dbm: null, percent_estimate: 100 },
     probe_suppression_active: true,
     mac_randomization_active: false,
+    tx_bitrate_mbps: null,
+    tx_retry_percent: 0,
+    rts_cts_active: false,
   },
   em_shield: {
     overlay_active: false,

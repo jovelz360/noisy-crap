@@ -118,39 +118,81 @@ pub fn evaluate_desired_state(
     (SecurityLevel::Level0Dormant, reason)
 }
 
-/// Pure RSSI-guided TX power step selector for Windows coarse driver levels.
-pub fn select_tx_power_step(
-    rssi_dbm: i32,
-    packet_loss_percent: f32,
-    rssi_floor_dbm: i32,
-) -> PowerStep {
-    if packet_loss_percent > 2.0 || rssi_dbm < rssi_floor_dbm {
+/// Conservative minimum TX power floor (dBm) to avoid hidden-node deafness and 1/2-FEC MCS collapse.
+pub const SAFE_MIN_TX_DBM: i32 = 8;
+/// Maximum acceptable MAC-layer TX retry percentage before stepping TX power back up.
+pub const MAX_TX_RETRY_PERCENT: f32 = 5.0;
+/// Maximum allowed relative drop from baseline uplink PHY bitrate before reverting TX trim.
+pub const MIN_MCS_BITRATE_RATIO: f32 = 0.75;
+/// Minimum PHY bitrate (Mbps) required before trimming TX power (blocks BPSK/QPSK 1/2-FEC downshift).
+pub const MIN_SAFE_PHY_MBPS: f32 = 54.0;
+/// RTS/CTS frame threshold (bytes) armed while dynamic TX power trimming is active.
+pub const RTS_CTS_PROTECTED_THRESHOLD: u32 = 256;
+
+/// Link health telemetry evaluated before reducing client uplink TX power.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TxLinkHealth {
+    pub rssi_dbm: i32,
+    pub packet_loss_percent: f32,
+    pub tx_retry_percent: f32,
+    pub tx_bitrate_mbps: Option<f32>,
+    pub baseline_tx_bitrate_mbps: Option<f32>,
+}
+
+/// Detect whether Wi-Fi rate control downshifted to an overly low/long-range MCS rate.
+pub fn mcs_downshift_detected(
+    tx_bitrate_mbps: Option<f32>,
+    baseline_tx_bitrate_mbps: Option<f32>,
+) -> bool {
+    let Some(rate) = tx_bitrate_mbps else {
+        return false;
+    };
+    if rate < MIN_SAFE_PHY_MBPS {
+        return true;
+    }
+    if let Some(base) = baseline_tx_bitrate_mbps {
+        if base > 0.0 && rate < base * MIN_MCS_BITRATE_RATIO {
+            return true;
+        }
+    }
+    false
+}
+
+fn tx_link_requires_full_power(health: &TxLinkHealth, rssi_floor_dbm: i32) -> bool {
+    health.packet_loss_percent > 2.0
+        || health.tx_retry_percent > MAX_TX_RETRY_PERCENT
+        || health.rssi_dbm < rssi_floor_dbm
+        || mcs_downshift_detected(health.tx_bitrate_mbps, health.baseline_tx_bitrate_mbps)
+}
+
+/// MCS-locked, retry-guarded TX power step selector for Windows coarse driver levels.
+pub fn select_tx_power_step_guarded(health: TxLinkHealth, rssi_floor_dbm: i32) -> PowerStep {
+    if tx_link_requires_full_power(&health, rssi_floor_dbm) {
         PowerStep::Highest
-    } else if rssi_dbm >= -48 {
+    } else if health.rssi_dbm >= -48 {
         PowerStep::Lowest
-    } else if rssi_dbm >= -56 {
+    } else if health.rssi_dbm >= -56 {
         PowerStep::MediumLow
-    } else if rssi_dbm >= -64 {
+    } else if health.rssi_dbm >= -64 {
         PowerStep::Medium
     } else {
         PowerStep::MediumHigh
     }
 }
 
-/// Pure RSSI-guided exact dBm selector for Linux `nl80211` continuous TX power control.
-pub fn select_tx_power_dbm(
-    rssi_dbm: i32,
-    packet_loss_percent: f32,
+/// MCS-locked, retry-guarded exact dBm selector for Linux `nl80211` continuous TX power control.
+pub fn select_tx_power_dbm_guarded(
+    health: TxLinkHealth,
     rssi_floor_dbm: i32,
     min_dbm: i32,
     max_dbm: i32,
 ) -> i32 {
-    let lo = min_dbm.min(max_dbm);
     let hi = min_dbm.max(max_dbm);
-    if packet_loss_percent > 2.0 || rssi_dbm < rssi_floor_dbm {
+    let lo = min_dbm.max(SAFE_MIN_TX_DBM).min(hi);
+    if tx_link_requires_full_power(&health, rssi_floor_dbm) {
         return hi;
     }
-    let headroom = rssi_dbm - rssi_floor_dbm;
+    let headroom = health.rssi_dbm - rssi_floor_dbm;
     let target = if headroom >= 28 {
         lo
     } else if headroom >= 20 {
@@ -163,6 +205,46 @@ pub fn select_tx_power_dbm(
         hi
     };
     target.clamp(lo, hi)
+}
+
+/// Pure RSSI-guided TX power step selector for Windows coarse driver levels.
+pub fn select_tx_power_step(
+    rssi_dbm: i32,
+    packet_loss_percent: f32,
+    rssi_floor_dbm: i32,
+) -> PowerStep {
+    select_tx_power_step_guarded(
+        TxLinkHealth {
+            rssi_dbm,
+            packet_loss_percent,
+            tx_retry_percent: 0.0,
+            tx_bitrate_mbps: None,
+            baseline_tx_bitrate_mbps: None,
+        },
+        rssi_floor_dbm,
+    )
+}
+
+/// Pure RSSI-guided exact dBm selector for Linux `nl80211` continuous TX power control.
+pub fn select_tx_power_dbm(
+    rssi_dbm: i32,
+    packet_loss_percent: f32,
+    rssi_floor_dbm: i32,
+    min_dbm: i32,
+    max_dbm: i32,
+) -> i32 {
+    select_tx_power_dbm_guarded(
+        TxLinkHealth {
+            rssi_dbm,
+            packet_loss_percent,
+            tx_retry_percent: 0.0,
+            tx_bitrate_mbps: None,
+            baseline_tx_bitrate_mbps: None,
+        },
+        rssi_floor_dbm,
+        min_dbm,
+        max_dbm,
+    )
 }
 
 /// Evaluate active Wi-Fi encryption policy and emit an alert descriptor for weak links.
@@ -201,6 +283,9 @@ struct PolicyRuntimeState {
     last_overlay_target: Option<OverlayTarget>,
     em_armed: bool,
     traffic_armed: bool,
+    last_link_id: Option<(Option<String>, Option<String>)>,
+    baseline_tx_bitrate_mbps: Option<f32>,
+    rts_cts_armed: bool,
 }
 
 impl PolicyRuntimeState {
@@ -216,6 +301,9 @@ impl PolicyRuntimeState {
             last_overlay_target: None,
             em_armed: false,
             traffic_armed: false,
+            last_link_id: None,
+            baseline_tx_bitrate_mbps: None,
+            rts_cts_armed: false,
         }
     }
 }
@@ -277,6 +365,12 @@ impl DaemonController {
         }
         if let Err(err) = self.backend.traffic_morpher.stop().await {
             warn!(error = %err, "failed to stop traffic morpher on shutdown");
+        }
+        if self.runtime.read().await.rts_cts_armed {
+            if let Err(err) = self.backend.rf_controller.set_rts_threshold(None).await {
+                debug!(error = %err, "failed to restore RTS threshold on shutdown");
+            }
+            self.runtime.write().await.rts_cts_armed = false;
         }
     }
 
@@ -365,25 +459,60 @@ impl DaemonController {
             debug!(error = %err, "set_mac_randomization failed");
         }
 
+        let link_id = if wifi.connected {
+            Some((wifi.ssid.clone(), wifi.bssid.clone()))
+        } else {
+            None
+        };
+        let baseline_tx_bitrate_mbps = {
+            let mut rt = self.runtime.write().await;
+            if rt.last_link_id != link_id {
+                rt.last_link_id = link_id;
+                rt.baseline_tx_bitrate_mbps = None;
+            }
+            if wifi.connected {
+                let at_full_tx = wifi.tx_power.step == PowerStep::Highest
+                    && wifi.tx_power.exact_dbm.is_none_or(|dbm| {
+                        dbm >= self.capabilities.rf.max_dbm.unwrap_or(20)
+                    });
+                if let Some(rate) = wifi.tx_bitrate_mbps.filter(|&r| r > 0.0) {
+                    if rt.baseline_tx_bitrate_mbps.is_none() || at_full_tx {
+                        rt.baseline_tx_bitrate_mbps = Some(
+                            rt.baseline_tx_bitrate_mbps
+                                .map_or(rate, |prev| prev.max(rate)),
+                        );
+                    }
+                }
+            }
+            rt.baseline_tx_bitrate_mbps
+        };
+
+        let mut tx_trimmed = false;
         if cfg.wifi.dynamic_tx_power {
             match self.capabilities.rf.tx_power_granularity {
                 noisy_crap_ipc::TxPowerGranularity::ExactDbm => {
-                    let min_dbm = self.capabilities.rf.min_dbm.unwrap_or(1);
+                    let min_dbm = self.capabilities.rf.min_dbm.unwrap_or(SAFE_MIN_TX_DBM);
                     let max_dbm = self.capabilities.rf.max_dbm.unwrap_or(20);
                     let target_dbm = if level1_or_higher {
                         match wifi.rssi_dbm {
-                            Some(rssi) => select_tx_power_dbm(
-                                rssi,
-                                wifi.packet_loss_percent,
+                            Some(rssi) => select_tx_power_dbm_guarded(
+                                TxLinkHealth {
+                                    rssi_dbm: rssi,
+                                    packet_loss_percent: wifi.packet_loss_percent,
+                                    tx_retry_percent: wifi.tx_retry_percent,
+                                    tx_bitrate_mbps: wifi.tx_bitrate_mbps,
+                                    baseline_tx_bitrate_mbps,
+                                },
                                 cfg.wifi.rssi_floor_dbm,
                                 min_dbm,
                                 max_dbm,
                             ),
-                            None => (min_dbm + max_dbm) / 2,
+                            None => max_dbm,
                         }
                     } else {
                         max_dbm
                     };
+                    tx_trimmed = target_dbm < max_dbm;
                     if wifi.tx_power.exact_dbm != Some(target_dbm) {
                         if let Err(err) = self
                             .backend
@@ -398,16 +527,22 @@ impl DaemonController {
                 noisy_crap_ipc::TxPowerGranularity::CoarseSteps => {
                     let target_step = if level1_or_higher {
                         match wifi.rssi_dbm {
-                            Some(rssi) => select_tx_power_step(
-                                rssi,
-                                wifi.packet_loss_percent,
+                            Some(rssi) => select_tx_power_step_guarded(
+                                TxLinkHealth {
+                                    rssi_dbm: rssi,
+                                    packet_loss_percent: wifi.packet_loss_percent,
+                                    tx_retry_percent: wifi.tx_retry_percent,
+                                    tx_bitrate_mbps: wifi.tx_bitrate_mbps,
+                                    baseline_tx_bitrate_mbps,
+                                },
                                 cfg.wifi.rssi_floor_dbm,
                             ),
-                            None => PowerStep::Medium,
+                            None => PowerStep::Highest,
                         }
                     } else {
                         PowerStep::Highest
                     };
+                    tx_trimmed = target_step != PowerStep::Highest;
                     if wifi.tx_power.step != target_step {
                         if let Err(err) = self
                             .backend
@@ -420,6 +555,20 @@ impl DaemonController {
                     }
                 }
                 noisy_crap_ipc::TxPowerGranularity::Unsupported => {}
+            }
+        }
+
+        let rts_was_armed = self.runtime.read().await.rts_cts_armed;
+        if rts_was_armed != tx_trimmed {
+            let threshold = if tx_trimmed {
+                Some(RTS_CTS_PROTECTED_THRESHOLD)
+            } else {
+                None
+            };
+            if let Err(err) = self.backend.rf_controller.set_rts_threshold(threshold).await {
+                debug!(error = %err, ?threshold, "set_rts_threshold failed");
+            } else {
+                self.runtime.write().await.rts_cts_armed = tx_trimmed;
             }
         }
 
@@ -945,6 +1094,7 @@ mod tests {
             m.tx_power = inner.tx_power;
             m.probe_suppression_active = inner.probe_suppression_active;
             m.mac_randomization_active = inner.mac_randomization_active;
+            m.rts_cts_active = inner.rts_cts_active;
             Ok(m)
         }
         async fn set_band_preference(
@@ -964,6 +1114,9 @@ mod tests {
         }
         async fn set_mac_randomization(&self, enabled: bool) -> PlatformResult<()> {
             self.inner.set_mac_randomization(enabled).await
+        }
+        async fn set_rts_threshold(&self, threshold_bytes: Option<u32>) -> PlatformResult<()> {
+            self.inner.set_rts_threshold(threshold_bytes).await
         }
         fn capabilities(&self) -> noisy_crap_ipc::RfCapabilities {
             self.inner.capabilities()
@@ -1075,11 +1228,46 @@ mod tests {
         assert_eq!(select_tx_power_step(-76, 0.0, -72), PowerStep::Highest);
         assert_eq!(select_tx_power_step(-40, 3.5, -72), PowerStep::Highest);
 
-        assert_eq!(select_tx_power_dbm(-42, 0.0, -72, 1, 20), 1);
-        assert_eq!(select_tx_power_dbm(-50, 0.0, -72, 1, 20), 5);
-        assert_eq!(select_tx_power_dbm(-60, 0.0, -72, 1, 20), 10);
+        assert_eq!(select_tx_power_dbm(-42, 0.0, -72, 1, 20), SAFE_MIN_TX_DBM);
+        assert_eq!(select_tx_power_dbm(-50, 0.0, -72, 1, 20), 11);
+        assert_eq!(select_tx_power_dbm(-60, 0.0, -72, 1, 20), 14);
         assert_eq!(select_tx_power_dbm(-80, 0.0, -72, 1, 20), 20);
         assert_eq!(select_tx_power_dbm(-42, 3.0, -72, 1, 20), 20);
+
+        // MCS downshift & TX retry hidden-node guardrails
+        let healthy = TxLinkHealth {
+            rssi_dbm: -42,
+            packet_loss_percent: 0.0,
+            tx_retry_percent: 1.5,
+            tx_bitrate_mbps: Some(400.0),
+            baseline_tx_bitrate_mbps: Some(400.0),
+        };
+        assert_eq!(select_tx_power_step_guarded(healthy, -72), PowerStep::Lowest);
+        assert_eq!(select_tx_power_dbm_guarded(healthy, -72, 1, 20), SAFE_MIN_TX_DBM);
+
+        // 25%+ MCS bitrate drop forces full power to prevent 1/2 FEC long-range leak
+        let mcs_dropped = TxLinkHealth {
+            tx_bitrate_mbps: Some(250.0),
+            ..healthy
+        };
+        assert_eq!(select_tx_power_step_guarded(mcs_dropped, -72), PowerStep::Highest);
+        assert_eq!(select_tx_power_dbm_guarded(mcs_dropped, -72, 1, 20), 20);
+
+        // Low PHY rate (< 54 Mbps) blocks TX trimming
+        let low_phy = TxLinkHealth {
+            tx_bitrate_mbps: Some(24.0),
+            baseline_tx_bitrate_mbps: Some(24.0),
+            ..healthy
+        };
+        assert_eq!(select_tx_power_step_guarded(low_phy, -72), PowerStep::Highest);
+
+        // Hidden-node retry spike (> 5%) immediately restores full power
+        let high_retry = TxLinkHealth {
+            tx_retry_percent: 7.5,
+            ..healthy
+        };
+        assert_eq!(select_tx_power_step_guarded(high_retry, -72), PowerStep::Highest);
+        assert_eq!(select_tx_power_dbm_guarded(high_retry, -72, 1, 20), 20);
 
         let open_wifi = WifiMetrics {
             connected: true,
@@ -1136,11 +1324,36 @@ mod tests {
         let controller = DaemonController::new(backend, store);
         controller.initialize().await;
 
-        // Public Wi-Fi -> Level 1, TX power stepped down to Lowest at -46 dBm, EM off
+        // Public Wi-Fi -> Level 1, TX power stepped down to Lowest at -46 dBm, RTS/CTS armed, EM off
         let snap1 = controller.snapshot().await;
         assert_eq!(snap1.telemetry.active_level, SecurityLevel::Level1PublicShield);
         assert_eq!(snap1.telemetry.wifi.tx_power.step, PowerStep::Lowest);
+        assert!(snap1.telemetry.wifi.rts_cts_active);
         assert!(!snap1.telemetry.em_shield.overlay_active);
+
+        // Hidden-node retry spike snaps TX power back to Highest & disarms RTS/CTS
+        rf.set_metrics(WifiMetrics {
+            connected: true,
+            ssid: Some("PublicCafe".into()),
+            rssi_dbm: Some(-46),
+            tx_retry_percent: 8.5,
+            encryption: WifiEncryption::Wpa2Aes,
+            ..WifiMetrics::default()
+        });
+        controller.reconcile().await;
+        let snap_retry = controller.snapshot().await;
+        assert_eq!(snap_retry.telemetry.wifi.tx_power.step, PowerStep::Highest);
+        assert!(!snap_retry.telemetry.wifi.rts_cts_active);
+
+        // Restore healthy link -> TX power trims again & RTS/CTS re-arms
+        rf.set_metrics(WifiMetrics {
+            connected: true,
+            ssid: Some("PublicCafe".into()),
+            rssi_dbm: Some(-46),
+            encryption: WifiEncryption::Wpa2Aes,
+            ..WifiMetrics::default()
+        });
+        controller.reconcile().await;
 
         // Enable traffic morphing & focus KeePassXC -> Level 2 arms EM + Traffic
         let mut traffic = snap1.config.traffic_morph.clone();

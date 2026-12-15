@@ -447,6 +447,11 @@ mod tests {
 
     #[test]
     fn nl80211_binary_codec_wpa_and_mac_generators() {
+        use crate::nl80211::{
+            build_set_rts_threshold_msg, NL80211_ATTR_WIPHY_RTS_THRESHOLD,
+            NL80211_RATE_INFO_BITRATE32, NL80211_RTS_THRESHOLD_DISABLE,
+            NL80211_STA_INFO_TX_BITRATE, NL80211_STA_INFO_TX_RETRIES,
+        };
         let resolve = build_resolve_nl80211_family_msg(10);
         assert!(resolve.len() > NLMSG_HDRLEN + GENL_HDRLEN);
 
@@ -471,9 +476,26 @@ mod tests {
         let stop_scan = build_stop_sched_scan_msg(29, 3, 12);
         assert_eq!(stop_scan[NLMSG_HDRLEN], NL80211_CMD_STOP_SCHED_SCAN);
 
+        let rts_on = build_set_rts_threshold_msg(29, 3, Some(256), 13);
+        let rts_on_attrs = parse_nla_attributes(&rts_on[NLMSG_HDRLEN + GENL_HDRLEN..]);
+        assert!(rts_on_attrs.iter().any(|a| {
+            a.attr_type == NL80211_ATTR_WIPHY_RTS_THRESHOLD && a.payload == 256u32.to_le_bytes()
+        }));
+        let rts_off = build_set_rts_threshold_msg(29, 3, None, 14);
+        let rts_off_attrs = parse_nla_attributes(&rts_off[NLMSG_HDRLEN + GENL_HDRLEN..]);
+        assert!(rts_off_attrs.iter().any(|a| {
+            a.attr_type == NL80211_ATTR_WIPHY_RTS_THRESHOLD
+                && a.payload == NL80211_RTS_THRESHOLD_DISABLE.to_le_bytes()
+        }));
+
+        let mut rate_nested = Vec::new();
+        push_nla(&mut rate_nested, NL80211_RATE_INFO_BITRATE32, &8667u32.to_le_bytes());
+
         let mut sta_nested = Vec::new();
         push_nla(&mut sta_nested, NL80211_STA_INFO_SIGNAL, &[(-49i8) as u8]);
+        push_nla(&mut sta_nested, NL80211_STA_INFO_TX_BITRATE, &rate_nested);
         push_nla(&mut sta_nested, NL80211_STA_INFO_TX_PACKETS, &1200u32.to_le_bytes());
+        push_nla(&mut sta_nested, NL80211_STA_INFO_TX_RETRIES, &24u32.to_le_bytes());
         push_nla(&mut sta_nested, NL80211_STA_INFO_TX_FAILED, &3u32.to_le_bytes());
         let mut sta_attrs = Vec::new();
         push_nla(&mut sta_attrs, NL80211_ATTR_WIPHY_FREQ, &5180u32.to_le_bytes());
@@ -481,7 +503,9 @@ mod tests {
         let stats = parse_nl80211_station_metrics(&sta_attrs);
         assert_eq!(stats.signal_dbm, Some(-49));
         assert_eq!(stats.tx_packets, Some(1200));
+        assert_eq!(stats.tx_retries, Some(24));
         assert_eq!(stats.tx_failed, Some(3));
+        assert_eq!(stats.tx_bitrate_mbps, Some(866.7));
         assert_eq!(freq_mhz_to_wifi_band(5180), WifiBand::Band5Ghz);
         assert_eq!(freq_mhz_to_wifi_band(2437), WifiBand::Band2_4Ghz);
 

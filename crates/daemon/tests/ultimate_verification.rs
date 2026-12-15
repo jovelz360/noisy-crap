@@ -1,8 +1,9 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use noisy_crap_daemon::policy::{
-    check_encryption_alert, evaluate_desired_state, matches_sensitive_rule, select_tx_power_dbm,
-    select_tx_power_step,
+    check_encryption_alert, evaluate_desired_state, matches_sensitive_rule, mcs_downshift_detected,
+    select_tx_power_dbm, select_tx_power_dbm_guarded, select_tx_power_step,
+    select_tx_power_step_guarded, TxLinkHealth, SAFE_MIN_TX_DBM,
 };
 use noisy_crap_ipc::{
     ActiveWindowInfo, AlertSeverity, AppConfig, PowerStep, SecurityLevel, SecurityMode,
@@ -775,13 +776,48 @@ fn ultimate_fsm_priority_and_alerts() {
         (SecurityLevel::Level0Dormant, TransitionReason::ManualLock)
     );
 
-    // TX power step & dBm boundaries
+    // TX power step & dBm boundaries (guarded by SAFE_MIN_TX_DBM, MCS rate, & TX retry)
     assert_eq!(select_tx_power_step(-42, 0.0, -72), PowerStep::Lowest);
     assert_eq!(select_tx_power_step(-78, 0.0, -72), PowerStep::Highest);
     assert_eq!(select_tx_power_step(-45, 3.5, -72), PowerStep::Highest);
-    assert_eq!(select_tx_power_dbm(-40, 0.0, -72, 1, 20), 1);
+    assert_eq!(select_tx_power_dbm(-40, 0.0, -72, 1, 20), SAFE_MIN_TX_DBM);
     assert_eq!(select_tx_power_dbm(-78, 0.0, -72, 1, 20), 20);
     assert_eq!(select_tx_power_dbm(-42, 4.0, -72, 1, 20), 20);
+
+    let health_ok = TxLinkHealth {
+        rssi_dbm: -42,
+        packet_loss_percent: 0.0,
+        tx_retry_percent: 1.0,
+        tx_bitrate_mbps: Some(540.0),
+        baseline_tx_bitrate_mbps: Some(600.0),
+    };
+    assert!(!mcs_downshift_detected(
+        health_ok.tx_bitrate_mbps,
+        health_ok.baseline_tx_bitrate_mbps
+    ));
+    assert_eq!(select_tx_power_dbm_guarded(health_ok, -72, 1, 20), SAFE_MIN_TX_DBM);
+    assert_eq!(
+        select_tx_power_step_guarded(
+            TxLinkHealth {
+                tx_bitrate_mbps: Some(300.0),
+                ..health_ok
+            },
+            -72
+        ),
+        PowerStep::Highest
+    );
+    assert_eq!(
+        select_tx_power_dbm_guarded(
+            TxLinkHealth {
+                tx_retry_percent: 6.2,
+                ..health_ok
+            },
+            -72,
+            1,
+            20
+        ),
+        20
+    );
 
     // Encryption alert checks
     let open_wifi = WifiMetrics {

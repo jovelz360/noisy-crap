@@ -170,8 +170,13 @@ export function TelemetryHeader({
               ? `${telemetry.wifi.tx_power.exact_dbm} dBm`
               : `${telemetry.wifi.tx_power.percent_estimate}%`}
           </div>
-          <div className="text-[11px] text-slate-400 capitalize">
-            {telemetry.wifi.tx_power.step.replace(/_/g, " ")}
+          <div className="text-[11px] text-slate-400">
+            <span className="capitalize">
+              {telemetry.wifi.tx_power.step.replace(/_/g, " ")}
+            </span>
+            {telemetry.wifi.tx_bitrate_mbps != null &&
+              ` · ${Math.round(telemetry.wifi.tx_bitrate_mbps)} Mbps`}
+            {telemetry.wifi.rts_cts_active && " · RTS/CTS"}
           </div>
         </div>
 
