@@ -86,15 +86,15 @@ Measured on this Windows host (`12` logical CPUs, steady-state `2500 ms` windows
 
 ---
 
-## 5. Initial Release 1 Packaged Binary Checksums (Pre-Audit Snapshot)
+## 5. Refreshed Release 1 Packaged Binary Checksums
 
 | Artifact Path | Size (bytes) | SHA-256 |
 |---|---:|---|
-| `target\release\noisy-crap-daemon.exe` | `4,891,136` | `E82825A1B656A4159B96204216378672FCDD7621C0883E35861B3582B9B013A6` |
-| `target\release\noisy-crap-desktop.exe` | `12,824,064` | `3333890F574B878778F8C280AE6A05D1FBDB2F21F27661FF3D567C817B7EC503` |
-| `target\release\noisy-crap-vps-stripper.exe` | `2,732,544` | `0CAB777A095802813026A8C8AFEA7A97FFB294A86B28D923A6D3F172292289D7` |
-| `target\release\bundle\nsis\Noisy Crap_0.1.0_x64-setup.exe` | `3,542,277` | `1F9E6B1CC7EC6AA9292AB007B10F58BB97F04DD9C1C9AA1C69F1AD21EB9EEAB0` |
-| `target\release\bundle\msi\Noisy Crap_0.1.0_x64_en-US.msi` | `5,472,256` | `716773818F219977F88E6E2232B2D4DB9859F1464229E2D88E9A5D60F633267A` |
+| `target\release\noisy-crap-daemon.exe` | `5,052,416` | `17A034759083F4B1011C0D86E5542546B89F5C3CC5D377D76BC97EC4C45B9F8E` |
+| `target\release\noisy-crap-desktop.exe` | `12,843,520` | `A7F5E3C27EA721F6EC0E6936DCC7F9E33FE4AD75C98F97CA000D750250DAFEB0` |
+| `target\release\noisy-crap-vps-stripper.exe` | `2,733,568` | `519E44291B333BBAA093ADD025312B9AC08DCEABEAA5433CBB63AA3AC9FF375A` |
+| `target\release\bundle\nsis\Noisy Crap_0.1.0_x64-setup.exe` | `3,606,905` | `62CD3597D2628996020D769974B97BAAC4308BA9CC9FE083A5CC7F87679A2F3A` |
+| `target\release\bundle\msi\Noisy Crap_0.1.0_x64_en-US.msi` | `5,545,984` | `87300BD40312F5325EF29B489C9192849E86F34988D2C13EA26FEB22E0C219C4` |
 
 ---
 

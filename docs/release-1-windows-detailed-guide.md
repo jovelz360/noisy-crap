@@ -231,9 +231,9 @@ flowchart TB
 
 ### Packaging & Deployment Scripts
 - **Installers built via `scripts/windows/build-release.ps1`:**
-  - `Noisy Crap_0.1.0_x64-setup.exe` (NSIS, `3.38 MiB` / `3,542,277` bytes)
-  - `Noisy Crap_0.1.0_x64_en-US.msi` (WiX MSI, `5.22 MiB` / `5,472,256` bytes)
-  - Bundles `noisy-crap-daemon` sidecar (`4,891,136` bytes) alongside `noisy-crap-desktop.exe` (`12,824,064` bytes); `noisy-crap-vps-stripper.exe` (`2,732,544` bytes) is packaged separately for peer deployment.
+  - `Noisy Crap_0.1.0_x64-setup.exe` (NSIS, `3.44 MiB` / `3,606,905` bytes)
+  - `Noisy Crap_0.1.0_x64_en-US.msi` (WiX MSI, `5.29 MiB` / `5,545,984` bytes)
+  - Bundles `noisy-crap-daemon` sidecar (`5,052,416` bytes) alongside `noisy-crap-desktop.exe` (`12,843,520` bytes); `noisy-crap-vps-stripper.exe` (`2,733,568` bytes) is packaged separately for peer deployment.
 - **Privileged Windows Task Installer (`scripts/windows/install-service.ps1`):** Registers an elevated `AtLogOn` task (`NoisyCrapZeroSilhouetteDaemon`) with automatic restart on failure so NDIS, WlanSvc, `BTHPORT`, `wintun`, and `WinDivert` driver hooks run seamlessly.
 
 ---
